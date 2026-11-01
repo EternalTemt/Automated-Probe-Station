@@ -20,6 +20,7 @@ class PSWidget(QWidget):
         self.combo_b = QComboBox()
         for combo in (self.combo_a, self.combo_b):
             combo.setEnabled(False)
+            combo.activated.connect(combo.hidePopup)
         form.addRow(QLabel("A:"), self.combo_a)
         form.addRow(QLabel("B:"), self.combo_b)
         layout.addLayout(form)

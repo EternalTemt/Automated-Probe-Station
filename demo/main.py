@@ -1,9 +1,8 @@
-import argparse
 import json
-import os
 import sys
+import time
 
-from PySide6.QtCore import QSettings, Qt, QThread, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer
 from PySide6.QtWidgets import QApplication
 
 import theme
@@ -16,33 +15,26 @@ from controller_widget import ControllerWidget
 from graph_widget import Graph
 from history_widget import History
 from PS_widget import PSWidget
-from session import DEFAULT_WORKDIR, LOCAL_CONFIG_NAME, Session
+from session import DEFAULT_WORKDIR, Session
 
 QC = Qt.ConnectionType.QueuedConnection
+PROGRAM_STARTED = time.monotonic()
 
 
 def resolve_workdir() -> str:
-    """Рабочая папка: -d (имя — под demo/data/, абсолютный путь — как есть),
-    иначе последняя выбранная в GUI (QSettings), иначе demo/data/."""
-    parser = argparse.ArgumentParser(description="Автоматизированная зондовая станция")
-    parser.add_argument("-d", "--directory", default=None,
-                        help="рабочая папка: короткое имя (под demo/data/) или абсолютный путь")
-    args, _ = parser.parse_known_args()
-    if args.directory:
-        if os.path.isabs(args.directory):
-            return args.directory
-        return os.path.join(DEFAULT_WORKDIR, args.directory)
-    saved = QSettings().value("workdir", type=str)
-    if saved and os.path.isdir(saved):
-        return saved
+    """Данные приложения всегда сохраняются в demo/data/."""
+    # parser = argparse.ArgumentParser(description="Автоматизированная зондовая станция")
+    # parser.add_argument("-d", "--directory", default=None)
+    # args, _ = parser.parse_known_args()
+    # if args.directory:
+    #     return os.path.join(DEFAULT_WORKDIR, args.directory)
     return DEFAULT_WORKDIR
 
 
 def build_application(workdir: str | None = None) -> tuple:
     """Создать приложение, потоки, объекты и окно, не запуская цикл событий.
 
-    workdir=None — разрешить по правилам resolve_workdir(); в тестах папка
-    передаётся явно (argparse и QSettings обходятся).
+    workdir=None — demo/data/; в тестах временная папка передаётся явно.
     """
     app = QApplication(sys.argv)
     app.setApplicationName("Automated Probe Station")
@@ -59,7 +51,7 @@ def build_application(workdir: str | None = None) -> tuple:
 
     k2636b = K2636B(debug=False)
     ps = PS(debug=False)
-    controller = Controller(k2636b, ps)
+    controller = Controller(k2636b, ps, clock_origin=PROGRAM_STARTED)
 
     for obj in (controller, k2636b, ps):
         obj.moveToThread(deviceThread)
@@ -93,6 +85,13 @@ def wire(app, controller, k2636b, ps, window, graph, history,
          controller_widget, actual_iv, ps_widget, session, deviceThread) -> None:
     """Все connect() приложения — в одном месте."""
     controller_widget.sig_start.connect(controller.start, QC)
+    controller_widget.sampleStarted.connect(
+        lambda sample: history.activate_dir(session.sample_dir(sample)))
+    controller_widget.sampleStarted.connect(lambda: history.set_locked(True))
+    history.sampleActivated.connect(controller_widget.sample_edit.setText)
+    controller.startDone.connect(lambda: history.set_locked(True), QC)
+    controller.stopDone.connect(lambda: history.set_locked(False), QC)
+    controller.startFailed.connect(lambda: history.set_locked(False), QC)
     controller_widget.sig_pause.connect(controller.pause, QC)
     controller_widget.sig_resume.connect(controller.resume, QC)
     controller_widget.sig_stop.connect(controller.stop, QC)
@@ -123,26 +122,18 @@ def wire(app, controller, k2636b, ps, window, graph, history,
         try:
             with open(path, encoding="utf-8") as f:
                 d = json.load(f)
-            graph.add_history_curve(path, d["u"], d["i"], color)
-        except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
+            if "data" in d:
+                u = [float(pair[0]) for pair in d["data"]]
+                i = [float(pair[1]) for pair in d["data"]]
+            else:
+                u, i = d["u"], d["i"]
+            graph.add_history_curve(path, u, i, color)
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError,
+                IndexError) as e:
             print(f"# main: не удалось прочитать {path}: {e}")
             history.mark_error(path)
 
     history.curveToggled.connect(on_curve_toggled)
-
-    def on_primary_changed(dir_path: str) -> None:
-        """«Сделать основной»: watcher — на local_config этой папки, если он есть."""
-        local = os.path.join(dir_path, LOCAL_CONFIG_NAME)
-        session.set_active_config(local if os.path.exists(local) else None)
-
-    history.primaryChanged.connect(on_primary_changed)
-
-    def on_workdir_changed(dir_path: str) -> None:
-        """Смена рабочей папки из GUI: session + запомнить в QSettings."""
-        session.set_workdir(dir_path)
-        QSettings().setValue("workdir", dir_path)
-
-    history.workdirChanged.connect(on_workdir_changed)
 
     session.configChanged.connect(controller_widget.apply_config_safe)
 

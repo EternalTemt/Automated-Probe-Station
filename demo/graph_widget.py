@@ -34,12 +34,14 @@ class Graph(QWidget):
             symbolBrush=(40, 110, 200),
         )
         self._history_curves: dict[str, object] = {}
+        self._history_data: dict[str, tuple[list, list]] = {}
 
     def add_history_curve(self, name: str, u: list, i: list, color) -> None:
         """Кривая из истории (.vac): именованная, переживает clear() живой кривой."""
         self.remove_history_curve(name)
+        self._history_data[name] = (list(u), list(i))
         self._history_curves[name] = self.plot_widget.plot(
-            list(u), list(i),
+            list(u), self._display_i(i),
             pen=pg.mkPen(color=color, width=1),
             symbol="s",
             symbolSize=4,
@@ -48,6 +50,7 @@ class Graph(QWidget):
 
     def remove_history_curve(self, name: str) -> None:
         curve = self._history_curves.pop(name, None)
+        self._history_data.pop(name, None)
         if curve is not None:
             self.plot_widget.removeItem(curve)
 
@@ -55,16 +58,25 @@ class Graph(QWidget):
         """Число кривых истории на графике (используется smoke_check)."""
         return len(self._history_curves)
 
+    def _display_i(self, values: list) -> list:
+        """В логарифмическом режиме показывать модуль тока."""
+        return [abs(i) for i in values] if self._log_scale else list(values)
+
     def add_point(self, u: float, i: float) -> None:
         """Новая точка развёртки от контроллера."""
         self._u.append(u)
         self._i.append(i)
-        self.curve.setData(self._u, self._i)
+        self.curve.setData(self._u, self._display_i(self._i))
 
     def set_log_scale(self, log_scale: bool) -> None:
-        """Переключение шкалы тока: False — линейная, True — логарифмическая (только вид оси)."""
+        """Логарифмическая шкала показывает |I|, линейная — исходный I."""
         self._log_scale = log_scale
         self.plot_widget.getPlotItem().setLogMode(x=False, y=log_scale)
+        self.plot_widget.setLabel("left", "|I|" if log_scale else "I", units="А")
+        self.curve.setData(self._u, self._display_i(self._i))
+        for name, curve in self._history_curves.items():
+            u, i = self._history_data[name]
+            curve.setData(u, self._display_i(i))
 
     def clear(self) -> None:
         """Очистка живой кривой (новый старт); кривые истории не трогает."""

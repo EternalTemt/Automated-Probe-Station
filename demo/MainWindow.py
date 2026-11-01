@@ -33,6 +33,7 @@ class MainWindow(QMainWindow):
         theme_layout.addWidget(QLabel("Тема:"))
         self.theme_combo = QComboBox()
         self.theme_combo.addItems(THEMES)
+        self.theme_combo.activated.connect(self.theme_combo.hidePopup)
         self.theme_combo.currentTextChanged.connect(self.themeChanged)
         theme_layout.addWidget(self.theme_combo)
         theme_layout.addStretch(1)

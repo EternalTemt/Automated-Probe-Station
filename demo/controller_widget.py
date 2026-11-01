@@ -22,13 +22,13 @@ I_MAX_MIN, I_MAX_MAX = 1e-9, 0.1
 class ControllerWidget(QWidget):
     """Поля параметров измерения + кнопки start/pause/resume и stop.
 
-    Значения и лимиты полей задаются активным конфигом (config.json рабочей
-    папки или local_config.json образца): подтягиваются при старте, по
-    сигналу session.configChanged (правки файла из консоли) и при выборе
-    образца с существующим local_config. Из GUI в JSON не пишется ничего.
+    Значения и лимиты полей задаются config.json: подтягиваются при старте
+    и по сигналу session.configChanged после правок файла из консоли.
+    Из GUI в JSON не пишется ничего.
     """
 
     sig_start = Signal(dict)
+    sampleStarted = Signal(str)
     sig_pause = Signal()
     sig_resume = Signal()
     sig_stop = Signal()
@@ -240,6 +240,7 @@ class ControllerWidget(QWidget):
         if self._state == "idle":
             params = self._collect_params()
             if params is not None:
+                self.sampleStarted.emit(params["sample"])
                 self.sig_start.emit(params)
         elif self._state == "started":
             self.sig_pause.emit()
@@ -262,25 +263,15 @@ class ControllerWidget(QWidget):
         self.v2_spin.setSingleStep(vs)
 
     def _on_sample_changed(self, sample: str) -> None:
-        """Смена образца: доступность start + local_config образца, если он есть."""
+        """Смена образца влияет только на доступность start."""
         self._update_buttons()
-        if self._state != "idle" or self._session is None:
-            return
-        local = self._session.local_config_path(sample) if sample else None
-        self._session.set_active_config(local)
-        if local is not None:
-            self.apply_config(self._session.read_config(local))
 
     def on_started(self) -> None:
-        """Измерение запущено: заблокировать поля, watcher — на local_config образца."""
+        """Измерение запущено: заблокировать поля."""
         self._state = "started"
         self.start_button.setText("pause")
         self._set_inputs_enabled(False)
         self._update_buttons()
-        if self._session is not None:
-            local = self._session.local_config_path(self.sample_edit.text())
-            if local is not None:
-                self._session.set_active_config(local)
 
     def on_paused(self) -> None:
         self._state = "paused"

@@ -2,7 +2,7 @@ import os
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -31,14 +31,13 @@ class History(QWidget):
     Папки подгружаются лениво: при старте добавляются без сканирования
     вглубь, содержимое (.vac + подпапки) читается при раскрытии блока.
     Галочка файла строит его кривую на графике (curveToggled, цвет из
-    палитры + квадрат-иконка). Контекстное меню папки: «Сделать основной»
-    (блок наверх, watcher на её local_config) и «Удалить из Истории»
+    палитры + квадрат-иконка). Контекстное меню папки: «Сделать активной»
+    (блок наверх, жирный шрифт, смена имени образца) и «Удалить из Истории»
     (только из GUI); меню файла: «Удалить с устройства» с подтверждением.
     """
 
     curveToggled = Signal(str, bool, QColor)
-    primaryChanged = Signal(str)
-    workdirChanged = Signal(str)
+    sampleActivated = Signal(str)
 
     def __init__(self, workdir: str | None = None, parent=None):
         super().__init__(parent)
@@ -50,6 +49,7 @@ class History(QWidget):
         self._items: dict[str, QTreeWidgetItem] = {}
         self._blocks: dict[str, QTreeWidgetItem] = {}
         self._primary_dir: str | None = None
+        self._locked = False
 
         layout = QVBoxLayout(self)
 
@@ -68,11 +68,8 @@ class History(QWidget):
 
         buttons = QHBoxLayout()
         self.add_folder_button = QPushButton("Добавить папку…")
-        self.workdir_button = QPushButton("Рабочая папка…")
         self.add_folder_button.clicked.connect(self._on_add_folder)
-        self.workdir_button.clicked.connect(self._on_change_workdir)
         buttons.addWidget(self.add_folder_button)
-        buttons.addWidget(self.workdir_button)
         layout.addLayout(buttons)
 
         if workdir:
@@ -139,6 +136,7 @@ class History(QWidget):
         item.setData(0, PATH_ROLE, path)
         item.setData(0, TYPE_ROLE, TYPE_FILE)
         self._set_checked(item, False)
+        item.setIcon(0, self._square_icon(QColor(Qt.GlobalColor.transparent)))
         if parent is not None:
             parent.addChild(item)
         self._items[path] = item
@@ -189,9 +187,19 @@ class History(QWidget):
         for item in ([primary] if primary else []) + dirs + files:
             self.tree.addTopLevelItem(item)
 
-    def _move_block_to_top(self, dir_path: str) -> None:
+    def activate_dir(self, dir_path: str) -> None:
+        """Сделать папку образца активной: жирный текст и первое место."""
+        block = self._add_block(dir_path)
+        for other_path, other in self._blocks.items():
+            font = QFont(other.font(0))
+            font.setBold(other_path == dir_path)
+            other.setFont(0, font)
         self._primary_dir = dir_path
         self._resort()
+
+    def set_locked(self, locked: bool) -> None:
+        """Запретить смену активной папки на время измерения."""
+        self._locked = locked
 
     # --- слоты сохранения и ошибок ---
 
@@ -201,7 +209,7 @@ class History(QWidget):
             return
         dir_path = os.path.dirname(path)
         block = self._add_block(dir_path)
-        self._move_block_to_top(dir_path)
+        self.activate_dir(dir_path)
         self._scan_block(block)
         item = self._items.get(path)
         if item is None:
@@ -248,7 +256,8 @@ class History(QWidget):
         self._shown[path] = on
         color = self._color_for(path) if on else self._colors.get(path, QColor())
         self._updating = True
-        item.setIcon(0, self._square_icon(color) if on else QIcon())
+        item.setIcon(0, self._square_icon(
+            color if on else QColor(Qt.GlobalColor.transparent)))
         self._updating = False
         self.curveToggled.emit(path, on, color)
 
@@ -290,13 +299,6 @@ class History(QWidget):
         if dir_path:
             self._add_block(dir_path)
 
-    def _on_change_workdir(self) -> None:
-        dir_path = QFileDialog.getExistingDirectory(
-            self, "Рабочая папка", self._workdir or "")
-        if dir_path:
-            self.set_workdir(dir_path)
-            self.workdirChanged.emit(dir_path)
-
     def _on_context_menu(self, pos) -> None:
         item = self.tree.itemAt(pos)
         if item is None:
@@ -305,14 +307,15 @@ class History(QWidget):
         menu = QMenu(self)
         if item_type == TYPE_DIR:
             dir_path = item.data(0, PATH_ROLE)
-            action_primary = menu.addAction("Сделать основной")
+            action_primary = menu.addAction("Сделать активной")
+            action_primary.setEnabled(not self._locked)
             action_forget = menu.addAction("Удалить из Истории")
             action_open = menu.addAction("Открыть в проводнике")
             chosen = self._exec_menu(menu, pos)
-            if chosen is action_primary:
-                self._move_block_to_top(dir_path)
+            if chosen is action_primary and not self._locked:
+                self.activate_dir(dir_path)
                 item.setExpanded(True)
-                self.primaryChanged.emit(dir_path)
+                self.sampleActivated.emit(os.path.basename(dir_path))
             elif chosen is action_forget:
                 self._forget_block(item)
             elif chosen is action_open:

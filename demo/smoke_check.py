@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from main import build_application  # noqa: E402
+from main import build_application, resolve_workdir  # noqa: E402
 from controller_widget import ControllerWidget  # noqa: E402
 from graph_widget import Graph  # noqa: E402
 from K2636B_widget import ActualIV  # noqa: E402
@@ -126,6 +126,11 @@ def step_config_startup(s: Smoke) -> None:
     check(not cw.sample_edit.text(), "старт: поле образца пустое")
     check(not cw.start_button.isEnabled(), "старт: start неактивен без имени образца")
     check(not cw.stop_button.isEnabled(), "старт: stop неактивен в idle")
+    from session import DEFAULT_WORKDIR
+    check(resolve_workdir() == DEFAULT_WORKDIR, "пользовательский запуск: всегда demo/data/")
+    h = s.window.findChild(History)
+    check(not hasattr(h, "workdir_button"), "кнопка выбора рабочей папки удалена")
+    check(h.add_folder_button.isEnabled(), "кнопка «Добавить папку…» сохранена")
 
 
 def step_watcher_idle_write(s: Smoke) -> None:
@@ -152,6 +157,10 @@ def step_set_params_full(s: Smoke) -> None:
     cw.i_max_spin.setValue(0.07)
     check(cw._ps_widget.combo_a.isEnabled(), "ячейки контактов доступны после выбора типа чипа")
     check(cw._ps_widget.combo_a.count() == 15, "диапазон MD2: 1..15")
+    cw._ps_widget.combo_a.showPopup()
+    cw._ps_widget.combo_a.activated.emit(0)
+    check(not cw._ps_widget.combo_a.view().isVisible(),
+          "список контактов автоматически закрывается после выбора")
     cw._ps_widget.combo_a.setCurrentText("3")
     cw._ps_widget.combo_b.setCurrentText("4")
 
@@ -161,9 +170,16 @@ def step_exercise_scale_and_channel(s: Smoke) -> None:
     s.cw.radio_log.click()
     check(s.graph._log_scale, "scaleChanged -> set_log_scale(True)")
     check(s.graph.plot_widget.getPlotItem().getViewBox().state["logMode"] == [False, True],
-          "лог-режим — через setLogMode оси (вид), не пересчёт значений")
+          "лог-режим — через setLogMode оси")
+    s.graph.add_point(0.0, -0.01)
+    check(list(s.graph.curve.getOriginalDataset()[1]) == [0.01],
+          "лог-режим: отрицательный ток отображается как |I|")
+    check(s.graph._i == [-0.01], "лог-режим: исходный ток со знаком сохранён")
     s.cw.radio_lin.click()
     check(not s.graph._log_scale, "scaleChanged -> set_log_scale(False)")
+    check(list(s.graph.curve.getOriginalDataset()[1]) == [-0.01],
+          "линейный режим: восстановлен исходный отрицательный ток")
+    s.graph.clear()
 
     s.aiv = s.window.findChild(ActualIV)
     aiv = s.aiv
@@ -181,6 +197,10 @@ def step_exercise_theme(s: Smoke) -> None:
     check(isinstance(s.cw.parentWidget(), QGroupBox), "controller_widget в рамке QGroupBox")
     check(isinstance(s.graph.parentWidget(), QGroupBox), "graph в рамке QGroupBox")
     check(s.window.theme_combo.isEnabled(), "селектор темы доступен")
+    s.window.theme_combo.showPopup()
+    s.window.theme_combo.activated.emit(0)
+    check(not s.window.theme_combo.view().isVisible(),
+          "список тем автоматически закрывается после выбора")
     s.window.theme_combo.setCurrentText("Тёмная")
     check("#2b2b2b" in s.app.styleSheet(), "тёмная тема применена (QSS)")
     s.window.theme_combo.setCurrentText("Светлая")
@@ -204,13 +224,17 @@ def step_points_flow(s: Smoke) -> None:
     check(os.path.isdir(sample_dir), "папка образца создана при нажатии start")
     check(os.path.isfile(os.path.join(sample_dir, "local_config.json")),
           "local_config.json создан в папке образца при первом start")
+    h = s.window.findChild(History)
+    block = h._blocks[sample_dir]
+    check(h.tree.topLevelItem(0) is block, "активная папка поднята наверх при start")
+    check(block.font(0).bold(), "активная папка выделена жирным при start")
+    check(h._locked, "смена активной папки заблокирована во время измерения")
     s.cw.radio_log.click()
     check(s.graph._log_scale, "переключение в лог во время измерения")
     s.cw.radio_lin.click()
     check(not s.aiv.radio_a.isEnabled(), "выбор канала A/B заблокирован во время измерения")
     check(s.cw.progress_bar.value() > 0, "прогресс-бар идёт во время измерения")
     check(s.window.theme_combo.isEnabled(), "селектор темы доступен во время измерения")
-    _rewrite_config(os.path.join(sample_dir, "local_config.json"), V1=-0.7)
 
 
 def step_pause(s: Smoke) -> None:
@@ -222,6 +246,8 @@ def step_paused(s: Smoke) -> None:
     check(s.cw.start_button.text() == "resume", "кнопка стала «resume»")
     check(s.cw.stop_button.isEnabled(), "stop активен на паузе (досрочное завершение)")
     check(not s.k.outputA, "на паузе output=0 (напряжение снято с образца)")
+    check(s.window.findChild(History)._locked,
+          "смена активной папки заблокирована на паузе")
     s._paused_count = s.graph.points_count()
 
 
@@ -253,8 +279,10 @@ def step_after_stop(s: Smoke) -> None:
     check(s.cw.v1_spin.isEnabled(), "поля разблокированы после остановки")
     check(not s.k.outputA, "после stop output=0")
     check(s.aiv.radio_a.isEnabled(), "выбор канала разблокирован после остановки")
-    check(s.cw.v1_spin.value() == -0.7,
-          "watcher: правка local_config во время измерения применена после stop")
+    check(not s.window.findChild(History)._locked,
+          "смена активной папки разблокирована после stop")
+    check(s.cw.v1_spin.value() == -1.0,
+          "local_config не применяется при смене образца и после stop")
 
     sample_dir = os.path.join(s.workdir, "TEST1")
     vacs = [f for f in list_files(sample_dir) if f.endswith(".vac")]
@@ -277,7 +305,13 @@ def step_after_stop(s: Smoke) -> None:
     check(p["channel"] == "A", ".vac: канал развёртки A")
     check(p["V1"] == -1.0 and p["V2"] == 1.0 and p["Vs"] == 0.2 and p["dt"] == 0.08,
           ".vac: параметры развёртки (с момента start, не watcher)")
-    check(len(d["u"]) > 0 and len(d["i"]) == len(d["u"]), ".vac: массивы точек")
+    check(d["columns"] == ["V", "I"] and len(d["data"]) > 0,
+          ".vac: данные записаны парами V/I")
+    check(all(re.fullmatch(r"-?\d\.\d{6}e[+-]\d+", value) is not None
+              for pair in d["data"] for value in pair),
+          ".vac: V/I — шесть знаков после запятой в экспоненциальной записи")
+    check(0 <= d["started_at"] <= d["saved_at"],
+          ".vac: время start/save — секунды от запуска программы")
 
     check(s.graph.points_count() == 0, "после stop живая кривая очищена")
 
@@ -299,6 +333,7 @@ def step_exercise_history(s: Smoke) -> None:
     check(not item.icon(0).isNull(), "история: цветной квадрат у отмеченного файла")
     item.setCheckState(0, Qt.CheckState.Unchecked)
     check(s.graph.history_curve_count() == 0, "история: снятие галочки убрало кривую")
+    check(not item.icon(0).isNull(), "история: при снятой галочке остаётся прозрачная иконка")
     item.setCheckState(0, Qt.CheckState.Checked)
     check(s.graph.history_curve_count() == 1, "история: повторная галочка вернула кривую")
 
@@ -317,6 +352,12 @@ def step_exercise_history(s: Smoke) -> None:
     check(any(alpha_block.child(j).text(0).endswith(".vac")
               for j in range(alpha_block.childCount())),
           "история: раскрытие папки сканирует её (веточное ветвление)")
+    legacy_path = os.path.join(alpha, "2026-01-01_00-00-00_asrv_DD05_A01_B02.vac")
+    legacy_item = h._items[legacy_path]
+    legacy_item.setCheckState(0, Qt.CheckState.Checked)
+    check(s.graph.history_curve_count() == 2,
+          "история: старый формат u/i по-прежнему читается")
+    legacy_item.setCheckState(0, Qt.CheckState.Unchecked)
 
     h.search_edit.setText("dd05")
     check(not alpha_block.isHidden(), "поиск: папка по подстроке имени видна")
@@ -324,14 +365,20 @@ def step_exercise_history(s: Smoke) -> None:
     h.search_edit.setText("")
     check(not block.isHidden(), "поиск: очистка строки вернула все папки")
 
-    h._move_block_to_top(alpha)
+    orig_exec = History._exec_menu
+    History._exec_menu = lambda self, menu, pos: menu.actions()[0]
+    try:
+        h._on_context_menu(h.tree.visualItemRect(alpha_block).center())
+    finally:
+        History._exec_menu = orig_exec
     check(h.tree.topLevelItem(0) is alpha_block,
-          "«Сделать основной»: папка поднята наверх")
-    h.primaryChanged.emit(alpha)
-    from session import Session
-    sess = s.cw._session
-    check(sess.active_config == os.path.join(alpha, "local_config.json"),
-          "«Сделать основной»: watcher переключён на local_config этой папки")
+          "«Сделать активной»: папка поднята наверх")
+    check(alpha_block.font(0).bold() and not block.font(0).bold(),
+          "«Сделать активной»: жирным выделена только выбранная папка")
+    check(s.cw.sample_edit.text() == "ALPHA_DD05",
+          "«Сделать активной»: имя образца взято из папки")
+    check(s.cw.v1_spin.value() == -1.0,
+          "«Сделать активной»: local_config не загружается")
     h._forget_block(alpha_block)
     check(h.tree.indexOfTopLevelItem(alpha_block) == -1,
           "«Удалить из Истории»: папка убрана из дерева")
@@ -364,25 +411,6 @@ def step_exercise_history(s: Smoke) -> None:
     check(not os.path.exists(s._vac_path), "история: файл удалён с диска")
     check(s._vac_path not in h._items, "история: файл удалён из списка")
     check(s.graph.history_curve_count() == 0, "история: кривая удалённого файла снята")
-
-
-def step_workdir_switch(s: Smoke) -> None:
-    """Смена рабочей папки из GUI: дерево и session перестраиваются."""
-    h = s.history
-    sess = s.cw._session
-    other = tempfile.mkdtemp(prefix="aps_smoke_other_")
-    h.set_workdir(other)
-    h.workdirChanged.emit(other)
-    check(sess.workdir == os.path.abspath(other), "рабочая папка: session переключена")
-    check(os.path.isfile(os.path.join(other, "config.json")),
-          "рабочая папка: config.json создан в новой папке")
-    check(h.tree.topLevelItemCount() == 0, "рабочая папка: дерево пустой папки пусто")
-    h.set_workdir(s.workdir)
-    h.workdirChanged.emit(s.workdir)
-    check(sess.workdir == os.path.abspath(s.workdir),
-          "рабочая папка: возврат в исходную")
-    check(h.tree.topLevelItemCount() >= 1,
-          "рабочая папка: дерево перестроено (папка TEST1 снова в списке)")
 
 
 def step_set_params_mid(s: Smoke) -> None:
@@ -510,6 +538,51 @@ def step_after_emergency_repeat(s: Smoke) -> None:
     check(s.c.state == "idle", "повторная авария: контроллер в idle")
 
 
+def step_set_params_connection_error(s: Smoke) -> None:
+    s.cw.sample_edit.setText("ERROR_DATA")
+    s.cw.v1_spin.setValue(-0.2)
+    s.cw.v2_spin.setValue(0.2)
+    s.cw.vs_spin.setValue(0.2)
+    s.cw.dt_spin.setValue(0.02)
+    s.cw.i_max_spin.setValue(0.07)
+    s.cw.start_button.click()
+
+
+def step_connection_error(s: Smoke) -> None:
+    check(len(s.c._u) > 0, "перед потерей соединения есть измеренные точки")
+    s.k.connectionLost.emit()
+
+
+def step_after_connection_error(s: Smoke) -> None:
+    check(s.c.state == "idle", "потеря соединения: контроллер в idle")
+    files = [f for f in list_files(os.path.join(s.workdir, "ERROR_DATA"))
+             if f.endswith(".vac")]
+    check(len(files) == 1, "потеря соединения: результат сохранён")
+    with open(os.path.join(s.workdir, "ERROR_DATA", files[0]), encoding="utf-8") as f:
+        d = json.load(f)
+    check(len(d["data"]) > 0, "потеря соединения: все накопленные точки записаны")
+    check(d["started_at"] <= d["saved_at"], "потеря соединения: сохранены метки времени")
+
+
+def step_start_empty_error(s: Smoke) -> None:
+    s.cw.sample_edit.setText("ERROR_EMPTY")
+    s.cw.start_button.click()
+    s.k.error.emit("ошибка до первой точки")
+
+
+def step_after_empty_error(s: Smoke) -> None:
+    files = [f for f in list_files(os.path.join(s.workdir, "ERROR_EMPTY"))
+             if f.endswith(".vac")]
+    check(len(files) == 1, "ошибка до первой точки: файл всё равно создан")
+    with open(os.path.join(s.workdir, "ERROR_EMPTY", files[0]), encoding="utf-8") as f:
+        d = json.load(f)
+    check(d["data"] == [], "ошибка до первой точки: data пуст")
+    check(d["params"]["sample"] == "ERROR_EMPTY",
+          "ошибка до первой точки: параметры образца сохранены")
+    check(d["started_at"] <= d["saved_at"],
+          "ошибка до первой точки: метки времени сохранены")
+
+
 def main() -> int:
     workdir = tempfile.mkdtemp(prefix="aps_smoke_")
     app, window, controller, k2636b, ps, deviceThread = build_application(
@@ -542,8 +615,7 @@ def main() -> int:
         .then(0, step_stop) \
         .then(600, step_after_stop) \
         .then(0, step_exercise_history) \
-        .then(100, step_workdir_switch) \
-        .then(0, step_set_params_mid) \
+        .then(100, step_set_params_mid) \
         .then(0, step_start_mid) \
         .then(130, step_stop_mid) \
         .then(500, step_after_stop_mid) \
@@ -554,7 +626,12 @@ def main() -> int:
         .then(0, step_start_emergency) \
         .then(0, step_after_emergency) \
         .then(100, step_start_emergency_repeat) \
-        .then(0, step_after_emergency_repeat)
+        .then(0, step_after_emergency_repeat) \
+        .then(100, step_set_params_connection_error) \
+        .then(120, step_connection_error) \
+        .then(300, step_after_connection_error) \
+        .then(0, step_start_empty_error) \
+        .then(300, step_after_empty_error)
 
     s.run(after)
 

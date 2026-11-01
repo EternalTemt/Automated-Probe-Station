@@ -1,6 +1,5 @@
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -10,6 +9,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from auto_closing_combo_box import AutoClosingComboBox
 from theme import THEMES
 
 
@@ -31,9 +31,8 @@ class MainWindow(QMainWindow):
         theme_layout = QHBoxLayout(theme_row)
         theme_layout.setContentsMargins(0, 0, 0, 0)
         theme_layout.addWidget(QLabel("Тема:"))
-        self.theme_combo = QComboBox()
+        self.theme_combo = AutoClosingComboBox()
         self.theme_combo.addItems(THEMES)
-        self.theme_combo.activated.connect(self.theme_combo.hidePopup)
         self.theme_combo.currentTextChanged.connect(self.themeChanged)
         theme_layout.addWidget(self.theme_combo)
         theme_layout.addStretch(1)

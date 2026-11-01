@@ -159,6 +159,7 @@ def step_set_params_full(s: Smoke) -> None:
     check(cw._ps_widget.combo_a.count() == 15, "диапазон MD2: 1..15")
     cw._ps_widget.combo_a.showPopup()
     cw._ps_widget.combo_a.activated.emit(0)
+    s.app.processEvents()
     check(not cw._ps_widget.combo_a.view().isVisible(),
           "список контактов автоматически закрывается после выбора")
     cw._ps_widget.combo_a.setCurrentText("3")
@@ -199,6 +200,7 @@ def step_exercise_theme(s: Smoke) -> None:
     check(s.window.theme_combo.isEnabled(), "селектор темы доступен")
     s.window.theme_combo.showPopup()
     s.window.theme_combo.activated.emit(0)
+    s.app.processEvents()
     check(not s.window.theme_combo.view().isVisible(),
           "список тем автоматически закрывается после выбора")
     s.window.theme_combo.setCurrentText("Тёмная")

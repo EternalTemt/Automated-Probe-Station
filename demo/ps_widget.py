@@ -1,4 +1,6 @@
-from PySide6.QtWidgets import QComboBox, QFormLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFormLayout, QLabel, QVBoxLayout, QWidget
+
+from auto_closing_combo_box import AutoClosingComboBox
 
 CHIP_RANGES = {
     "MD2": (1, 15),
@@ -16,11 +18,10 @@ class PSWidget(QWidget):
         layout = QVBoxLayout(self)
 
         form = QFormLayout()
-        self.combo_a = QComboBox()
-        self.combo_b = QComboBox()
+        self.combo_a = AutoClosingComboBox()
+        self.combo_b = AutoClosingComboBox()
         for combo in (self.combo_a, self.combo_b):
             combo.setEnabled(False)
-            combo.activated.connect(combo.hidePopup)
         form.addRow(QLabel("A:"), self.combo_a)
         form.addRow(QLabel("B:"), self.combo_b)
         layout.addLayout(form)

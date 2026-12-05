@@ -9,6 +9,9 @@ try:
 except ImportError:
     usb = None
 
+# Адрес порта K2636B
+instr = "USB0::1510::9782::4627736\x00::0::INSTR"
+
 
 class K2636B(QObject):
     """Драйвер Keithley 2636B: два независимых SMU-канала (smua, smub)."""

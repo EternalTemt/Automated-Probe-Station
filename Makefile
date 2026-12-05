@@ -1,10 +1,10 @@
 PY := .asp_env/bin/python
 .DEFAULT_GOAL := help
 
-.PHONY: help install run test clean-data
+.PHONY: help install run test clean-data stm32-gui
 
 help: ## Показать список доступных команд
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
+	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  make %-12s %s\n", $$1, $$2}'
 
 install: ## Создать .asp_env и поставить зависимости из requirements.txt
@@ -13,6 +13,9 @@ install: ## Создать .asp_env и поставить зависимости
 
 run: ## Запустить GUI; данные сохраняются в demo/data/
 	$(PY) demo/main.py
+
+stm32-gui: ## Отправлять STM32 PING/SET/RESET из GUI; порт выбирается вручную
+	$(PY) tools/stm32_gui.py
 
 test: ## Headless-проверка всего сценария без железа и дисплея
 	QT_QPA_PLATFORM=offscreen $(PY) -u demo/smoke_check.py

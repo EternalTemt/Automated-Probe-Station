@@ -4,13 +4,14 @@ import shutil
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, Signal
 
+from measurement_file import DATA_EXT
+
 # Рабочая папка по умолчанию (если не передан -d и нет сохранённой в QSettings).
 # Чтобы изменить место сохранения данных по умолчанию — правится этот параметр.
 DEFAULT_WORKDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
 CONFIG_NAME = "config.json"
 LOCAL_CONFIG_NAME = "local_config.json"
-DATA_EXT = ".vac"
 
 DEFAULT_CONFIG = {
     "values": {

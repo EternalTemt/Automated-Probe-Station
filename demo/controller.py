@@ -1,4 +1,3 @@
-import json
 import os
 import time
 from datetime import datetime
@@ -7,6 +6,7 @@ from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 
 from K2636B import K2636B
 from PS import PS
+from measurement_file import DATA_EXT, build_document, write_measurement
 
 IDLE = "idle"
 MEASUREMENTS = "measurements"
@@ -74,6 +74,7 @@ class Controller(QObject):
             print(f"# controller: ошибка снятия напряжения при выходе: {e}")
         self.k.close()
         self.ps.release()
+        self.ps.close()
         self.shutdownDone.emit()
 
     @Slot(dict)
@@ -239,39 +240,42 @@ class Controller(QObject):
         self._halt(save=True, natural=True)
 
     def _save(self) -> str:
-        """Сохранить параметры, время и пары V/I в .vac (JSON)."""
+        """Сохранить снимок параметров, время и пары V/I в canonical .json."""
         session_dir = self._params["session_dir"]
         base = (f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{self._params['sample']}"
                 f"_A{self._params['contactA']:02d}_B{self._params['contactB']:02d}")
 
-        vac_path = os.path.join(session_dir, base + ".vac")
+        path = os.path.join(session_dir, base + DATA_EXT)
         n = 0
-        while os.path.exists(vac_path):
+        while os.path.exists(path):
             n += 1
-            vac_path = os.path.join(session_dir, f"{base}_{n}.vac")
+            path = os.path.join(session_dir, f"{base}_{n}{DATA_EXT}")
 
-        data = {
-            "params": {
-                "sample": self._params["sample"],
-                "chipType": self._params["chipType"],
-                "V1": self._params["V1"],
-                "V2": self._params["V2"],
-                "Vs": self._params["Vs"],
-                "dt": self._params["dt"],
-                "i_max": self._params["i_max"],
-                "channel": self.channel,
-                "contactA": self._params["contactA"],
-                "contactB": self._params["contactB"],
+        saved_since_app_launch = time.monotonic() - self._clock_origin
+        document = build_document(
+            sample=self._params["sample"],
+            chip_type=self._params["chipType"],
+            contacts={
+                "A": self._params["contactA"],
+                "B": self._params["contactB"],
             },
-            "started_at": self._started_at,
-            "saved_at": time.monotonic() - self._clock_origin,
-            "columns": ["V", "I"],
-            "data": [[f"{u:.6e}", f"{i:.6e}"] for u, i in zip(self._u, self._i)],
-        }
-        with open(vac_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-
-        return vac_path
+            settings={
+                "channel": self.channel,
+                "start_voltage_V": self._params["V1"],
+                "end_voltage_V": self._params["V2"],
+                "voltage_step_V": self._params["Vs"],
+                "delay_s": self._params["dt"],
+                "current_limit_A": self._params["i_max"],
+            },
+            timing={
+                "started_since_app_launch_s": self._started_at,
+                "saved_since_app_launch_s": saved_since_app_launch,
+            },
+            voltages=self._u,
+            currents=self._i,
+        )
+        write_measurement(path, document)
+        return path
 
     @staticmethod
     def _validate(params: dict) -> str | None:

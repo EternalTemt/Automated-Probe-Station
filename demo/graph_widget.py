@@ -37,7 +37,7 @@ class Graph(QWidget):
         self._history_data: dict[str, tuple[list, list]] = {}
 
     def add_history_curve(self, name: str, u: list, i: list, color) -> None:
-        """Кривая из истории (.vac): именованная, переживает clear() живой кривой."""
+        """Кривая из истории (.json/.vac): именованная, переживает clear() живой кривой."""
         self.remove_history_curve(name)
         self._history_data[name] = (list(u), list(i))
         self._history_curves[name] = self.plot_widget.plot(

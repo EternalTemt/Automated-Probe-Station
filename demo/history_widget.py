@@ -2,18 +2,36 @@ import os
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QPainter,
+    QPalette,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QHBoxLayout,
     QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+)
+
+from measurement_file import (
+    MEASUREMENT_EXTENSIONS,
+    is_measurement_candidate,
 )
 
 PATH_ROLE = Qt.ItemDataRole.UserRole
@@ -22,18 +40,65 @@ TYPE_DIR = "dir"
 TYPE_FILE = "file"
 TYPE_PLACEHOLDER = "placeholder"
 
-DATA_EXT = ".vac"
+
+class _CheckOutlineDelegate(QStyledItemDelegate):
+    """Тонкий контур поверх штатного checkbox-индикатора дерева.
+
+    Размеры, отступы и сама галка остаются штатными: после обычной отрисовки
+    рисуется 1 px контур внутри уже рассчитанного
+    SE_ItemViewItemCheckIndicator.  Цвет — palette.Text или
+    palette.HighlightedText (роль с большим контрастом к фону индикатора)
+    для светлой/тёмной темы.
+    """
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        super().paint(painter, option, index)
+
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        if not (opt.features & QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator):
+            return
+
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        rect = style.subElementRect(
+            QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, widget)
+        if not rect.isValid() or rect.width() <= 2 or rect.height() <= 2:
+            return
+
+        base = opt.palette.color(QPalette.ColorRole.Base)
+        text = opt.palette.color(QPalette.ColorRole.Text)
+        highlighted = opt.palette.color(QPalette.ColorRole.HighlightedText)
+        # Selected light rows have a light indicator fill: palette.HighlightedText
+        # (white) would vanish there. Choose the role with more contrast against
+        # the indicator base, so light uses Text and dark uses HighlightedText.
+        if abs(highlighted.lightnessF() - base.lightnessF()) > \
+                abs(text.lightnessF() - base.lightnessF()):
+            color = highlighted
+        else:
+            color = text
+        pen = QPen(color)
+        pen.setWidth(1)
+        pen.setCosmetic(True)
+
+        painter.save()
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(rect.adjusted(0, 0, -1, -1))
+        painter.restore()
 
 
 class History(QWidget):
-    """История измерений: дерево папок рабочей директории с .vac-файлами.
+    """История измерений: дерево папок рабочей директории с файлами измерений.
 
-    Папки подгружаются лениво: при старте добавляются без сканирования
-    вглубь, содержимое (.vac + подпапки) читается при раскрытии блока.
-    Галочка файла строит его кривую на графике (curveToggled, цвет из
-    палитры + квадрат-иконка). Контекстное меню папки: «Сделать активной»
-    (блок наверх, жирный шрифт, смена имени образца) и «Удалить из Истории»
-    (только из GUI); меню файла: «Удалить с устройства» с подтверждением.
+    Измерения — canonical `.json` и старые `.vac`; конфиги и произвольные
+    JSON в дерево не попадают. Папки подгружаются лениво: при старте
+    добавляются без сканирования вглубь, содержимое (измерения + подпапки)
+    читается при раскрытии блока. Галочка файла строит его кривую на графике
+    (curveToggled, цвет из палитры + квадрат-иконка). Контекстное меню папки:
+    «Сделать активной» (блок наверх, жирный шрифт, смена имени образца) и
+    «Удалить из Истории» (только из GUI); меню файла: «Удалить с устройства»
+    с подтверждением.
     """
 
     curveToggled = Signal(str, bool, QColor)
@@ -64,6 +129,8 @@ class History(QWidget):
         self.tree.itemExpanded.connect(self._on_item_expanded)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
+        self._check_outline_delegate = _CheckOutlineDelegate(self.tree)
+        self.tree.setItemDelegate(self._check_outline_delegate)
         layout.addWidget(self.tree, stretch=1)
 
         buttons = QHBoxLayout()
@@ -91,7 +158,7 @@ class History(QWidget):
 
         for sub in self._subdirs(dir_path):
             self._add_block(sub)
-        for name in self._vac_files(dir_path):
+        for name in self._measurement_files(dir_path):
             self._make_file_item(os.path.join(dir_path, name))
         self._resort()
 
@@ -105,12 +172,19 @@ class History(QWidget):
         return sorted(subs, key=lambda p: os.path.basename(p).lower())
 
     @staticmethod
-    def _vac_files(dir_path: str) -> list[str]:
-        """.vac-файлы папки (без вложенности), новые по mtime первыми."""
+    def _measurement_files(dir_path: str) -> list[str]:
+        """Файлы измерений папки (без вложенности), новые по mtime первыми.
+
+        `.vac` показываются всегда (старое поведение, битые — с ошибкой);
+        `.json` — только измерения, конфиги и произвольные JSON исключаются.
+        """
         try:
-            files = [f for f in os.listdir(dir_path) if f.endswith(DATA_EXT)]
+            names = [f for f in os.listdir(dir_path)
+                     if f.lower().endswith(MEASUREMENT_EXTENSIONS)]
         except OSError:
             return []
+        files = [f for f in names
+                 if is_measurement_candidate(os.path.join(dir_path, f))]
         files.sort(key=lambda f: os.path.getmtime(os.path.join(dir_path, f)),
                    reverse=True)
         return files
@@ -151,7 +225,7 @@ class History(QWidget):
         return block
 
     def _scan_block(self, block: QTreeWidgetItem) -> None:
-        """Раскрытие ленивого блока: прочитать .vac и подпапки (один уровень)."""
+        """Раскрытие ленивого блока: прочитать измерения и подпапки (один уровень)."""
         if block.childCount() != 1 or \
                 block.child(0).data(0, TYPE_ROLE) != TYPE_PLACEHOLDER:
             return
@@ -160,7 +234,7 @@ class History(QWidget):
         for sub in self._subdirs(dir_path):
             if sub not in self._blocks:
                 block.addChild(self._make_dir_item(sub))
-        for name in self._vac_files(dir_path):
+        for name in self._measurement_files(dir_path):
             path = os.path.join(dir_path, name)
             if path not in self._items:
                 self._make_file_item(path, parent=block)
@@ -228,7 +302,7 @@ class History(QWidget):
             block.insertChild(0, self._make_file_item(path))
 
     def mark_error(self, path: str) -> None:
-        """Пометить битый .vac: подпись «(ошибка)», галочка снята."""
+        """Пометить битый файл измерения: подпись «(ошибка)», галочка снята."""
         item = self._items.get(path)
         if item is None:
             return
@@ -295,7 +369,8 @@ class History(QWidget):
     # --- кнопки и контекстное меню ---
 
     def _on_add_folder(self) -> None:
-        dir_path = QFileDialog.getExistingDirectory(self, "Папка с файлами .vac")
+        dir_path = QFileDialog.getExistingDirectory(
+            self, "Папка с файлами измерений (.json/.vac)")
         if dir_path:
             self._add_block(dir_path)
 

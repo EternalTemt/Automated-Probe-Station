@@ -1,4 +1,3 @@
-import json
 import sys
 import time
 
@@ -14,6 +13,7 @@ from controller import Controller
 from controller_widget import ControllerWidget
 from graph_widget import Graph
 from history_widget import History
+from measurement_file import MeasurementError, read_curves
 from PS_widget import PSWidget
 from session import DEFAULT_WORKDIR, Session
 
@@ -115,21 +115,14 @@ def wire(app, controller, k2636b, ps, window, graph, history,
     controller.stopDone.connect(graph.clear, QC)
 
     def on_curve_toggled(path: str, on: bool, color) -> None:
-        """Галочка истории: построить кривую из .vac или снять её с графика."""
+        """Галочка истории: построить кривую из .json/.vac или снять её."""
         if not on:
             graph.remove_history_curve(path)
             return
         try:
-            with open(path, encoding="utf-8") as f:
-                d = json.load(f)
-            if "data" in d:
-                u = [float(pair[0]) for pair in d["data"]]
-                i = [float(pair[1]) for pair in d["data"]]
-            else:
-                u, i = d["u"], d["i"]
+            u, i = read_curves(path)
             graph.add_history_curve(path, u, i, color)
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError,
-                IndexError) as e:
+        except (MeasurementError, OSError) as e:
             print(f"# main: не удалось прочитать {path}: {e}")
             history.mark_error(path)
 
@@ -148,6 +141,22 @@ def wire(app, controller, k2636b, ps, window, graph, history,
     controller_widget.chipTypeChanged.connect(ps_widget.set_chip_type)
     controller_widget.scaleChanged.connect(graph.set_log_scale)
 
+    # PS: все запросы GUI -> worker-поток, ответы worker -> GUI.
+    ps_widget.requestConnect.connect(ps.connect_port, QC)
+    ps_widget.requestSimulation.connect(ps.select_simulation, QC)
+    ps_widget.requestDisconnect.connect(ps.disconnect_port, QC)
+    ps_widget.requestPing.connect(ps.ping, QC)
+    ps_widget.requestStatus.connect(ps.status, QC)
+    ps_widget.requestApply.connect(ps.apply_contacts, QC)
+    ps.modeChanged.connect(ps_widget.on_mode_changed, QC)
+    ps.connectionChanged.connect(ps_widget.on_connection_changed, QC)
+    ps.contactsChanged.connect(ps_widget.on_contacts_changed, QC)
+    ps.logMessage.connect(ps_widget.on_log, QC)
+    ps.statusReceived.connect(ps_widget.on_status, QC)
+    ps.error.connect(ps_widget.on_error, QC)
+    ps.operationFinished.connect(ps_widget.on_operation_finished, QC)
+    ps_widget.busyChanged.connect(controller_widget.set_manual_busy)
+
     window.shutdownRequested.connect(controller.shutdown, QC)
     controller.shutdownDone.connect(window.on_shutdown_done, QC)
 
@@ -156,7 +165,7 @@ def wire(app, controller, k2636b, ps, window, graph, history,
         graph.apply_theme(theme.graph_colors(name))
 
     window.themeChanged.connect(apply_theme)
-    apply_theme(window.theme_combo.currentText())
+    apply_theme(window.current_theme)
 
 
 def main() -> int:

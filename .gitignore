@@ -1,7 +1,7 @@
 structure_of_proj.md
 Test/
 reference/
-
+.DS_Store
 __pycache__/
 *.py[cod]
 .asp_env/

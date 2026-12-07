@@ -1,6 +1,6 @@
 Test/
 reference/
-
+.DS_Store
 __pycache__/
 *.py[cod]
 .asp_env/

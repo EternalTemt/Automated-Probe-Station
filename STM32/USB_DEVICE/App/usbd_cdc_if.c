@@ -22,7 +22,7 @@
 #include "usbd_cdc_if.h"
 
 /* USER CODE BEGIN INCLUDE */
-//#include "main.h"
+#include "main.h"
 /* USER CODE END INCLUDE */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -30,10 +30,8 @@
 /* Private macro -------------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-/* Private variables ---------------------------------------------------------*/
-#define CMD_BUFFER_SIZE 128
 extern volatile uint8_t cmd_ready;
-extern char cmd_buffer[CMD_BUFFER_SIZE];
+extern char cmd_buffer[];
 /* USER CODE END PV */
 
 /** @addtogroup STM32_USB_OTG_DEVICE_LIBRARY
@@ -261,26 +259,21 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
 {
   /* USER CODE BEGIN 6 */
+  uint32_t len = *Len;
+  if (len > 0 && !cmd_ready)
+  {
+    if (len >= 64) len = 63;
+    memcpy(cmd_buffer, Buf, len);
+    cmd_buffer[len] = '\0';
+
+    while (len > 0 && (cmd_buffer[len - 1] == '\r' || cmd_buffer[len - 1] == '\n'))
+    {
+      cmd_buffer[--len] = '\0';
+    }
+    if (len > 0) cmd_ready = 1;
+  }
   USBD_CDC_SetRxBuffer(&hUsbDeviceFS, &Buf[0]);
   USBD_CDC_ReceivePacket(&hUsbDeviceFS);
-
-  uint16_t cmd_idx = 0;
-
-  for (uint32_t i = 0; i < *Len; i++)
-  {
-    char c = (char)Buf[i];
-
-    if (cmd_idx >= (CMD_BUFFER_SIZE - 1) || c == '\r' || c == '\n')
-    {
-        cmd_buffer[cmd_idx] = '\0'; // Завершаем строку
-        cmd_ready = 1;               // Сигнализируем main.c: "строка готова!"
-        break; // Выходим из цикла, чтобы не обрабатывать лишние символы
-    }
-    else 
-    {
-      cmd_buffer[cmd_idx++] = c;
-    }
-  }
   return (USBD_OK);
   /* USER CODE END 6 */
 }

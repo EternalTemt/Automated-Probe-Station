@@ -1,11 +1,12 @@
-import json
 import os
+import time
 from datetime import datetime
 
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 
 from K2636B import K2636B
 from PS import PS
+from measurement_file import DATA_EXT, build_document, write_measurement
 
 IDLE = "idle"
 MEASUREMENTS = "measurements"
@@ -33,7 +34,8 @@ class Controller(QObject):
 
     startup = Signal()
 
-    def __init__(self, k2636b: K2636B, ps: PS, parent=None):
+    def __init__(self, k2636b: K2636B, ps: PS, parent=None,
+                 clock_origin: float | None = None):
         super().__init__(parent)
         self.k = k2636b
         self.ps = ps
@@ -47,6 +49,8 @@ class Controller(QObject):
         self._u: list[float] = []
         self._i: list[float] = []
         self._token = 0
+        self._clock_origin = time.monotonic() if clock_origin is None else clock_origin
+        self._started_at: float | None = None
 
         self.sig_next_point.connect(self.next_point, Qt.ConnectionType.QueuedConnection)
 
@@ -70,6 +74,7 @@ class Controller(QObject):
             print(f"# controller: ошибка снятия напряжения при выходе: {e}")
         self.k.close()
         self.ps.release()
+        self.ps.close()
         self.shutdownDone.emit()
 
     @Slot(dict)
@@ -103,6 +108,7 @@ class Controller(QObject):
         self._voltages = self._build_sweep(params["V1"], params["V2"], params["Vs"])
         self._idx = 0
         self._u, self._i = [], []
+        self._started_at = time.monotonic() - self._clock_origin
         self.state = MEASUREMENTS
         self.startDone.emit()
         self.progressUpdated.emit(0)
@@ -145,28 +151,18 @@ class Controller(QObject):
 
     @Slot()
     def on_connection_lost(self) -> None:
-        """Обработка потери соединения с K2636B: остановка, output=0."""
+        """Потеря соединения: остановить прибор и сохранить накопленные точки."""
         print("# controller: потеряно соединение с K2636B — аварийная остановка")
         if self.state in (MEASUREMENTS, WAITING):
-            self._token += 1
-            try:
-                self._set_output(False)
-            except Exception:
-                pass
-            self.state = IDLE
+            self._halt(save=True)
             self.startFailed.emit("Потеряно соединение с K2636B — измерение прервано")
 
     @Slot(str)
     def on_device_error(self, message: str) -> None:
-        """Обработка ошибки драйвера: та же остановка, что при потере соединения."""
+        """Ошибка драйвера: остановить прибор и сохранить накопленные точки."""
         print(f"# controller: ошибка прибора: {message}")
         if self.state in (MEASUREMENTS, WAITING):
-            self._token += 1
-            try:
-                self._set_output(False)
-            except Exception:
-                pass
-            self.state = IDLE
+            self._halt(save=True)
             self.startFailed.emit(f"Ошибка прибора: {message}")
 
     @Slot()
@@ -213,8 +209,14 @@ class Controller(QObject):
     def _halt(self, save: bool, natural: bool = False) -> None:
         """Переход measurements/waiting -> idle: output=0, V=0, сохранение, сброс."""
         self._token += 1
-        self._set_output(False)
-        self._set_voltage(0.0)
+        try:
+            self._set_output(False)
+        except Exception as e:
+            print(f"# controller: ошибка снятия output: {e}")
+        try:
+            self._set_voltage(0.0)
+        except Exception as e:
+            print(f"# controller: ошибка сброса напряжения: {e}")
 
         path = ""
         if save:
@@ -238,38 +240,42 @@ class Controller(QObject):
         self._halt(save=True, natural=True)
 
     def _save(self) -> str:
-        """Сохранить .vac (JSON: params + u/i) в папку образца, вернуть путь."""
+        """Сохранить снимок параметров, время и пары V/I в canonical .json."""
         session_dir = self._params["session_dir"]
         base = (f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{self._params['sample']}"
                 f"_A{self._params['contactA']:02d}_B{self._params['contactB']:02d}")
 
-        vac_path = os.path.join(session_dir, base + ".vac")
+        path = os.path.join(session_dir, base + DATA_EXT)
         n = 0
-        while os.path.exists(vac_path):
+        while os.path.exists(path):
             n += 1
-            vac_path = os.path.join(session_dir, f"{base}_{n}.vac")
+            path = os.path.join(session_dir, f"{base}_{n}{DATA_EXT}")
 
-        data = {
-            "params": {
-                "sample": self._params["sample"],
-                "chipType": self._params["chipType"],
-                "V1": self._params["V1"],
-                "V2": self._params["V2"],
-                "Vs": self._params["Vs"],
-                "dt": self._params["dt"],
-                "i_max": self._params["i_max"],
-                "channel": self.channel,
-                "contactA": self._params["contactA"],
-                "contactB": self._params["contactB"],
+        saved_since_app_launch = time.monotonic() - self._clock_origin
+        document = build_document(
+            sample=self._params["sample"],
+            chip_type=self._params["chipType"],
+            contacts={
+                "A": self._params["contactA"],
+                "B": self._params["contactB"],
             },
-            "u": list(self._u),
-            "i": list(self._i),
-            "saved_at": datetime.now().isoformat(timespec="seconds"),
-        }
-        with open(vac_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-
-        return vac_path
+            settings={
+                "channel": self.channel,
+                "start_voltage_V": self._params["V1"],
+                "end_voltage_V": self._params["V2"],
+                "voltage_step_V": self._params["Vs"],
+                "delay_s": self._params["dt"],
+                "current_limit_A": self._params["i_max"],
+            },
+            timing={
+                "started_since_app_launch_s": self._started_at,
+                "saved_since_app_launch_s": saved_since_app_launch,
+            },
+            voltages=self._u,
+            currents=self._i,
+        )
+        write_measurement(path, document)
+        return path
 
     @staticmethod
     def _validate(params: dict) -> str | None:

@@ -1,9 +1,7 @@
-import argparse
-import json
-import os
 import sys
+import time
 
-from PySide6.QtCore import QSettings, Qt, QThread, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer
 from PySide6.QtWidgets import QApplication
 
 import theme
@@ -15,34 +13,28 @@ from controller import Controller
 from controller_widget import ControllerWidget
 from graph_widget import Graph
 from history_widget import History
+from measurement_file import MeasurementError, read_curves
 from PS_widget import PSWidget
-from session import DEFAULT_WORKDIR, LOCAL_CONFIG_NAME, Session
+from session import DEFAULT_WORKDIR, Session
 
 QC = Qt.ConnectionType.QueuedConnection
+PROGRAM_STARTED = time.monotonic()
 
 
 def resolve_workdir() -> str:
-    """Рабочая папка: -d (имя — под demo/data/, абсолютный путь — как есть),
-    иначе последняя выбранная в GUI (QSettings), иначе demo/data/."""
-    parser = argparse.ArgumentParser(description="Автоматизированная зондовая станция")
-    parser.add_argument("-d", "--directory", default=None,
-                        help="рабочая папка: короткое имя (под demo/data/) или абсолютный путь")
-    args, _ = parser.parse_known_args()
-    if args.directory:
-        if os.path.isabs(args.directory):
-            return args.directory
-        return os.path.join(DEFAULT_WORKDIR, args.directory)
-    saved = QSettings().value("workdir", type=str)
-    if saved and os.path.isdir(saved):
-        return saved
+    """Данные приложения всегда сохраняются в demo/data/."""
+    # parser = argparse.ArgumentParser(description="Автоматизированная зондовая станция")
+    # parser.add_argument("-d", "--directory", default=None)
+    # args, _ = parser.parse_known_args()
+    # if args.directory:
+    #     return os.path.join(DEFAULT_WORKDIR, args.directory)
     return DEFAULT_WORKDIR
 
 
 def build_application(workdir: str | None = None) -> tuple:
     """Создать приложение, потоки, объекты и окно, не запуская цикл событий.
 
-    workdir=None — разрешить по правилам resolve_workdir(); в тестах папка
-    передаётся явно (argparse и QSettings обходятся).
+    workdir=None — demo/data/; в тестах временная папка передаётся явно.
     """
     app = QApplication(sys.argv)
     app.setApplicationName("Automated Probe Station")
@@ -59,7 +51,7 @@ def build_application(workdir: str | None = None) -> tuple:
 
     k2636b = K2636B(debug=False)
     ps = PS(debug=False)
-    controller = Controller(k2636b, ps)
+    controller = Controller(k2636b, ps, clock_origin=PROGRAM_STARTED)
 
     for obj in (controller, k2636b, ps):
         obj.moveToThread(deviceThread)
@@ -93,6 +85,13 @@ def wire(app, controller, k2636b, ps, window, graph, history,
          controller_widget, actual_iv, ps_widget, session, deviceThread) -> None:
     """Все connect() приложения — в одном месте."""
     controller_widget.sig_start.connect(controller.start, QC)
+    controller_widget.sampleStarted.connect(
+        lambda sample: history.activate_dir(session.sample_dir(sample)))
+    controller_widget.sampleStarted.connect(lambda: history.set_locked(True))
+    history.sampleActivated.connect(controller_widget.sample_edit.setText)
+    controller.startDone.connect(lambda: history.set_locked(True), QC)
+    controller.stopDone.connect(lambda: history.set_locked(False), QC)
+    controller.startFailed.connect(lambda: history.set_locked(False), QC)
     controller_widget.sig_pause.connect(controller.pause, QC)
     controller_widget.sig_resume.connect(controller.resume, QC)
     controller_widget.sig_stop.connect(controller.stop, QC)
@@ -116,33 +115,18 @@ def wire(app, controller, k2636b, ps, window, graph, history,
     controller.stopDone.connect(graph.clear, QC)
 
     def on_curve_toggled(path: str, on: bool, color) -> None:
-        """Галочка истории: построить кривую из .vac или снять её с графика."""
+        """Галочка истории: построить кривую из .json/.vac или снять её."""
         if not on:
             graph.remove_history_curve(path)
             return
         try:
-            with open(path, encoding="utf-8") as f:
-                d = json.load(f)
-            graph.add_history_curve(path, d["u"], d["i"], color)
-        except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
+            u, i = read_curves(path)
+            graph.add_history_curve(path, u, i, color)
+        except (MeasurementError, OSError) as e:
             print(f"# main: не удалось прочитать {path}: {e}")
             history.mark_error(path)
 
     history.curveToggled.connect(on_curve_toggled)
-
-    def on_primary_changed(dir_path: str) -> None:
-        """«Сделать основной»: watcher — на local_config этой папки, если он есть."""
-        local = os.path.join(dir_path, LOCAL_CONFIG_NAME)
-        session.set_active_config(local if os.path.exists(local) else None)
-
-    history.primaryChanged.connect(on_primary_changed)
-
-    def on_workdir_changed(dir_path: str) -> None:
-        """Смена рабочей папки из GUI: session + запомнить в QSettings."""
-        session.set_workdir(dir_path)
-        QSettings().setValue("workdir", dir_path)
-
-    history.workdirChanged.connect(on_workdir_changed)
 
     session.configChanged.connect(controller_widget.apply_config_safe)
 
@@ -157,6 +141,22 @@ def wire(app, controller, k2636b, ps, window, graph, history,
     controller_widget.chipTypeChanged.connect(ps_widget.set_chip_type)
     controller_widget.scaleChanged.connect(graph.set_log_scale)
 
+    # PS: все запросы GUI -> worker-поток, ответы worker -> GUI.
+    ps_widget.requestConnect.connect(ps.connect_port, QC)
+    ps_widget.requestSimulation.connect(ps.select_simulation, QC)
+    ps_widget.requestDisconnect.connect(ps.disconnect_port, QC)
+    ps_widget.requestPing.connect(ps.ping, QC)
+    ps_widget.requestStatus.connect(ps.status, QC)
+    ps_widget.requestApply.connect(ps.apply_contacts, QC)
+    ps.modeChanged.connect(ps_widget.on_mode_changed, QC)
+    ps.connectionChanged.connect(ps_widget.on_connection_changed, QC)
+    ps.contactsChanged.connect(ps_widget.on_contacts_changed, QC)
+    ps.logMessage.connect(ps_widget.on_log, QC)
+    ps.statusReceived.connect(ps_widget.on_status, QC)
+    ps.error.connect(ps_widget.on_error, QC)
+    ps.operationFinished.connect(ps_widget.on_operation_finished, QC)
+    ps_widget.busyChanged.connect(controller_widget.set_manual_busy)
+
     window.shutdownRequested.connect(controller.shutdown, QC)
     controller.shutdownDone.connect(window.on_shutdown_done, QC)
 
@@ -165,7 +165,7 @@ def wire(app, controller, k2636b, ps, window, graph, history,
         graph.apply_theme(theme.graph_colors(name))
 
     window.themeChanged.connect(apply_theme)
-    apply_theme(window.theme_combo.currentText())
+    apply_theme(window.current_theme)
 
 
 def main() -> int:

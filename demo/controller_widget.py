@@ -1,5 +1,5 @@
 from PySide6.QtCore import QRegularExpression, Signal
-from PySide6.QtGui import QRegularExpressionValidator
+from PySide6.QtGui import QFont, QFontMetrics, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDoubleSpinBox,
@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QProgressBar,
     QPushButton,
-    QRadioButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -19,16 +19,38 @@ V2_MIN, V2_MAX = 0.001, 1.000
 I_MAX_MIN, I_MAX_MAX = 1e-9, 0.1
 
 
+def _fit_editor(widget: QWidget) -> None:
+    """Высота поля по fontMetrics + QSS padding, чтобы текст не обрезался."""
+    needed = widget.fontMetrics().height() + 12
+    if widget.minimumHeight() < needed:
+        widget.setMinimumHeight(needed)
+    widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+
+def _toggle_button(text: str, accessible: str, tooltip: str) -> QPushButton:
+    """Checkable QPushButton-переключатель: стиль задаётся QSS по property."""
+    button = QPushButton(text)
+    button.setCheckable(True)
+    button.setProperty("segment", "true")
+    button.setAccessibleName(accessible)
+    button.setToolTip(tooltip)
+    # Ширина по жирному начертанию: checked (bold) не должен менять layout.
+    bold = QFont(button.font())
+    bold.setBold(True)
+    button.setMinimumWidth(QFontMetrics(bold).horizontalAdvance(text) + 24)
+    return button
+
+
 class ControllerWidget(QWidget):
     """Поля параметров измерения + кнопки start/pause/resume и stop.
 
-    Значения и лимиты полей задаются активным конфигом (config.json рабочей
-    папки или local_config.json образца): подтягиваются при старте, по
-    сигналу session.configChanged (правки файла из консоли) и при выборе
-    образца с существующим local_config. Из GUI в JSON не пишется ничего.
+    Значения и лимиты полей задаются config.json: подтягиваются при старте
+    и по сигналу session.configChanged после правок файла из консоли.
+    Из GUI в JSON не пишется ничего.
     """
 
     sig_start = Signal(dict)
+    sampleStarted = Signal(str)
     sig_pause = Signal()
     sig_resume = Signal()
     sig_stop = Signal()
@@ -42,6 +64,7 @@ class ControllerWidget(QWidget):
         self._ps_widget = ps_widget
         self._session = session
         self._state = "idle"
+        self._manual_busy = False
         self._pending_config: dict | None = None
 
         layout = QVBoxLayout(self)
@@ -55,6 +78,7 @@ class ControllerWidget(QWidget):
             QRegularExpressionValidator(QRegularExpression("^[A-Za-z0-9._-]{0,15}$"))
         )
         self.sample_edit.textChanged.connect(self._on_sample_changed)
+        _fit_editor(self.sample_edit)
         form.addRow("Образец", self.sample_edit)
 
         self.v1_spin = QDoubleSpinBox()
@@ -62,6 +86,7 @@ class ControllerWidget(QWidget):
         self.v1_spin.setDecimals(3)
         self.v1_spin.setSuffix(" В")
         self.v1_spin.setValue(-1.000)
+        _fit_editor(self.v1_spin)
         form.addRow("V1 (начало)", self.v1_spin)
 
         self.v2_spin = QDoubleSpinBox()
@@ -69,6 +94,7 @@ class ControllerWidget(QWidget):
         self.v2_spin.setDecimals(3)
         self.v2_spin.setSuffix(" В")
         self.v2_spin.setValue(1.000)
+        _fit_editor(self.v2_spin)
         form.addRow("V2 (конец)", self.v2_spin)
 
         self.vs_spin = QDoubleSpinBox()
@@ -78,6 +104,7 @@ class ControllerWidget(QWidget):
         self.vs_spin.setSuffix(" В")
         self.vs_spin.setValue(0.1)
         self.vs_spin.valueChanged.connect(self._on_vs_changed)
+        _fit_editor(self.vs_spin)
         form.addRow("Шаг Vs", self.vs_spin)
         self._on_vs_changed(self.vs_spin.value())
 
@@ -87,6 +114,7 @@ class ControllerWidget(QWidget):
         self.dt_spin.setSingleStep(0.05)
         self.dt_spin.setSuffix(" с")
         self.dt_spin.setValue(0.0)
+        _fit_editor(self.dt_spin)
         form.addRow("Δt", self.dt_spin)
 
         self.i_max_spin = QDoubleSpinBox()
@@ -95,36 +123,69 @@ class ControllerWidget(QWidget):
         self.i_max_spin.setSingleStep(0.001)
         self.i_max_spin.setSuffix(" А")
         self.i_max_spin.setValue(0.01)
+        _fit_editor(self.i_max_spin)
         form.addRow("I_max", self.i_max_spin)
 
         layout.addLayout(form)
 
-        chip_row = QHBoxLayout()
-        chip_row.addWidget(QLabel("Тип чипа:"))
-        self.radio_op2 = QRadioButton("OP2")
-        self.radio_md2 = QRadioButton("MD2")
+        # Две равные колонки в один ряд: подпись сверху, кнопки ниже.
+        # Так плашки «Тип чипа» и «Масштаб» стоят параллельно и влезают
+        # в правую панель ~300-320 px без уменьшения шрифта.
+        self.toggles_widget = QWidget()
+        toggles_row = QHBoxLayout(self.toggles_widget)
+        toggles_row.setContentsMargins(0, 0, 0, 0)
+        toggles_row.setSpacing(10)
+
+        self.chip_column = QWidget()
+        chip_column_layout = QVBoxLayout(self.chip_column)
+        chip_column_layout.setContentsMargins(0, 0, 0, 0)
+        chip_column_layout.setSpacing(4)
+        chip_column_layout.addWidget(QLabel("Тип чипа:"))
+        # Видимые checkable-кнопки; имена radio_* сохранены как совместимые
+        # атрибуты (тесты/конфиг), но тип теперь QPushButton.
+        self.radio_op2 = _toggle_button("OP2", "Тип чипа OP2",
+                                        "Выбрать тип чипа OP2")
+        self.radio_md2 = _toggle_button("MD2", "Тип чипа MD2",
+                                        "Выбрать тип чипа MD2")
         self._chip_group = QButtonGroup(self)
+        self._chip_group.setExclusive(True)
         self._chip_group.addButton(self.radio_op2)
         self._chip_group.addButton(self.radio_md2)
         self._chip_group.buttonClicked.connect(self._on_chip_clicked)
-        chip_row.addWidget(self.radio_op2)
-        chip_row.addWidget(self.radio_md2)
-        chip_row.addStretch(1)
-        layout.addLayout(chip_row)
+        chip_buttons = QHBoxLayout()
+        chip_buttons.setSpacing(6)
+        chip_buttons.addWidget(self.radio_op2)
+        chip_buttons.addWidget(self.radio_md2)
+        chip_buttons.addStretch(1)
+        chip_column_layout.addLayout(chip_buttons)
+        toggles_row.addWidget(self.chip_column, 1)
 
-        scale_row = QHBoxLayout()
-        scale_row.addWidget(QLabel("Масштаб:"))
-        self.radio_lin = QRadioButton("лин")
-        self.radio_log = QRadioButton("лог")
+        self.scale_column = QWidget()
+        scale_column_layout = QVBoxLayout(self.scale_column)
+        scale_column_layout.setContentsMargins(0, 0, 0, 0)
+        scale_column_layout.setSpacing(4)
+        scale_column_layout.addWidget(QLabel("Масштаб:"))
+        # Короткие подписи (полные «Линейный»/«Логарифмический» не влезают
+        # в правую колонку 1024x768 без обрезания); полный текст — в tooltip.
+        self.radio_lin = _toggle_button("Лин.", "Линейный масштаб",
+                                        "Линейный масштаб графика")
+        self.radio_log = _toggle_button("Лог.", "Логарифмический масштаб",
+                                        "Логарифмический масштаб графика")
         self.radio_lin.setChecked(True)
         self._scale_group = QButtonGroup(self)
+        self._scale_group.setExclusive(True)
         self._scale_group.addButton(self.radio_lin)
         self._scale_group.addButton(self.radio_log)
         self._scale_group.buttonClicked.connect(self._on_scale_clicked)
-        scale_row.addWidget(self.radio_lin)
-        scale_row.addWidget(self.radio_log)
-        scale_row.addStretch(1)
-        layout.addLayout(scale_row)
+        scale_buttons = QHBoxLayout()
+        scale_buttons.setSpacing(6)
+        scale_buttons.addWidget(self.radio_lin)
+        scale_buttons.addWidget(self.radio_log)
+        scale_buttons.addStretch(1)
+        scale_column_layout.addLayout(scale_buttons)
+        toggles_row.addWidget(self.scale_column, 1)
+
+        layout.addWidget(self.toggles_widget)
 
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("color: red;")
@@ -238,8 +299,18 @@ class ControllerWidget(QWidget):
         """Кнопка «start» по кругу: start -> pause -> resume -> pause ..."""
         self._clear_error()
         if self._state == "idle":
+            if self._manual_busy:
+                self._show_error(
+                    "Дождитесь завершения операции с зондовой станцией."
+                )
+                return
             params = self._collect_params()
             if params is not None:
+                # Сначала закрыть ручные команды PS, не дожидаясь worker-потока:
+                # иначе Apply мог бы встать в очередь перед/после старта.
+                if self._ps_widget is not None:
+                    self._ps_widget.set_enabled(False)
+                self.sampleStarted.emit(params["sample"])
                 self.sig_start.emit(params)
         elif self._state == "started":
             self.sig_pause.emit()
@@ -251,10 +322,12 @@ class ControllerWidget(QWidget):
         self.sig_stop.emit()
 
     def _on_chip_clicked(self, button) -> None:
-        self.chipTypeChanged.emit(button.text())
+        # Не полагаемся на текст кнопки: сигнал по идентичности.
+        self.chipTypeChanged.emit(
+            "MD2" if button is self.radio_md2 else "OP2")
 
     def _on_scale_clicked(self, button) -> None:
-        self.scaleChanged.emit(button.text() == "лог")
+        self.scaleChanged.emit(button is self.radio_log)
 
     def _on_vs_changed(self, vs: float) -> None:
         """Шаг стрелок V1/V2 равен Vs: изменения кратны шагу развёртки."""
@@ -262,25 +335,15 @@ class ControllerWidget(QWidget):
         self.v2_spin.setSingleStep(vs)
 
     def _on_sample_changed(self, sample: str) -> None:
-        """Смена образца: доступность start + local_config образца, если он есть."""
+        """Смена образца влияет только на доступность start."""
         self._update_buttons()
-        if self._state != "idle" or self._session is None:
-            return
-        local = self._session.local_config_path(sample) if sample else None
-        self._session.set_active_config(local)
-        if local is not None:
-            self.apply_config(self._session.read_config(local))
 
     def on_started(self) -> None:
-        """Измерение запущено: заблокировать поля, watcher — на local_config образца."""
+        """Измерение запущено: заблокировать поля."""
         self._state = "started"
         self.start_button.setText("pause")
         self._set_inputs_enabled(False)
         self._update_buttons()
-        if self._session is not None:
-            local = self._session.local_config_path(self.sample_edit.text())
-            if local is not None:
-                self._session.set_active_config(local)
 
     def on_paused(self) -> None:
         self._state = "paused"
@@ -310,10 +373,17 @@ class ControllerWidget(QWidget):
         self._update_buttons()
         self._show_error(reason)
 
+    def set_manual_busy(self, busy: bool) -> None:
+        """Ручная операция PS выполняется: не пускать start в очередь к порту."""
+        self._manual_busy = bool(busy)
+        self._update_buttons()
+
     def _update_buttons(self) -> None:
-        """start неактивен без имени образца; stop — только вне idle."""
-        self.start_button.setEnabled(
-            self._state != "idle" or bool(self.sample_edit.text()))
+        """start неактивен без имени образца и во время ручной операции PS."""
+        start_ready = self._state != "idle" or (
+            bool(self.sample_edit.text()) and not self._manual_busy
+        )
+        self.start_button.setEnabled(start_ready)
         self.stop_button.setEnabled(self._state != "idle")
 
     def _set_inputs_enabled(self, enabled: bool) -> None:

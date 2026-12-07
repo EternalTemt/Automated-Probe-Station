@@ -49,7 +49,7 @@ QObject-координатор не нужен.
 | waiting → measurements | `sig_resume` | `set_output_*=1`, возврат напряжения точки `_idx-1`, выдержка delay (`QTimer.singleShot`), продолжение цикла → `resumeDone` |
 | measurements/waiting → idle | `sig_stop` (кнопка stop) **или** естественный конец плана | `set_output_*=0`, V=0, сохранение .vac, `stopDone(vac_path)`; при естественном конце дополнительно `finished` |
 | measurements → idle (авария i_max) | измеренный `|I| >= i_max` (проверка в `_measure_point`) | те же действия, что по stop (output=0, V=0, сохранение данных) + `startFailed(причина)` — GUI показывает «Экстренная остановка: \|I\| достиг i_max» |
-| measurements/waiting → idle (авария прибора) | `K2636B.connectionLost` / `K2636B.error` | попытка `output=0`, `startFailed(причина)` |
+| measurements/waiting → idle (авария прибора) | `K2636B.connectionLost` / `K2636B.error` | попытка `output=0`, V=0, сохранение накопленных данных, `stopDone(vac_path)`, `startFailed(причина)` |
 
 Цикл развёртки событийный: одна точка = `set_voltage` → выдержка delay через
 `QTimer.singleShot` в worker-потоке → `get_iv` → `pointUpdated(u, i)` →
@@ -83,11 +83,11 @@ waiting (досрочное завершение, в т.ч. с паузы).
 
 | Сигнал | Слот(ы) | Смысл |
 |---|---|---|
-| `Controller.startDone` | `ControllerWidget.on_started`, `Graph.clear`, `ActualIV.lock` | измерение запущено: блокировать поля и выбор канала, кнопка → «pause», график чистится, watcher session — на local_config образца |
-| `Controller.startFailed(str)` | `ControllerWidget.on_start_failed`, `ActualIV.unlock` | старт отклонён (валидация/коммутация/output) или вынужденный переход в idle (авария i_max, потеря связи, ошибка прибора): причина в status_label, остаться в idle |
+| `Controller.startDone` | `ControllerWidget.on_started`, `Graph.clear`, `ActualIV.lock`, `History.set_locked(True)` | измерение запущено: блокировать поля, выбор канала и смену активной папки |
+| `Controller.startFailed(str)` | `ControllerWidget.on_start_failed`, `ActualIV.unlock`, `History.set_locked(False)` | старт отклонён или измерение аварийно завершено: причина в status_label, idle, история разблокирована |
 | `Controller.pauseDone` | `ControllerWidget.on_paused` | кнопка → «resume» |
 | `Controller.resumeDone` | `ControllerWidget.on_resumed` | кнопка → «pause» |
-| `Controller.stopDone(str)` | `ControllerWidget.on_stopped`, `History.on_measurement_saved`, `Graph.clear`, `ActualIV.unlock` | остановлено; str — путь к .vac ("" при ошибке сохранения). Живая кривая очищается; файл появляется первым в блоке истории **с прожатой галочкой** — измерение сразу показывается из файла; выбор канала разблокируется |
+| `Controller.stopDone(str)` | `ControllerWidget.on_stopped`, `History.on_measurement_saved`, `Graph.clear`, `ActualIV.unlock`, `History.set_locked(False)` | остановлено; str — путь к .vac ("" при ошибке сохранения). Файл показывается из истории, поля и активация папки разблокируются |
 | `Controller.pointUpdated(u, i)` | `Graph.add_point` | точка развёртки на график I(U) |
 | `Controller.progressUpdated(int)` | `ControllerWidget.progress_bar.setValue` | процент выполнения развёртки (измерено точек / всего в плане — при постоянном темпе Δt это доля затраченного времени); 0 на старте и при stop, 100 при естественном конце |
 | `Controller.finished` | (подписка опциональна, слушает smoke_check) | естественный конец развёртки (после `stopDone`) |
@@ -98,22 +98,19 @@ waiting (досрочное завершение, в т.ч. с паузы).
 | Сигнал | Слот | Смысл |
 |---|---|---|
 | `ControllerWidget.chipTypeChanged(str)` | `PSWidget.set_chip_type` | тип чипа OP2/MD2 → диапазон контактов 1..13 / 1..15, ячейки доступны |
-| `ControllerWidget.scaleChanged(bool)` | `Graph.set_log_scale` | True = логарифмическая шкала тока (вид оси, `setLogMode`; не пересчёт значений) |
+| `ControllerWidget.scaleChanged(bool)` | `Graph.set_log_scale` | True = логарифмическая шкала и отображение \|I\| для живой и исторических кривых; исходные I со знаком сохраняются |
 | `MainWindow.themeChanged(str)` | apply_theme (замыкание в `wire()`) | применить тему: `app.setStyleSheet(theme.qss(name))` + `graph.apply_theme(theme.graph_colors(name))` |
-| `History.curveToggled(str, bool, QColor)` | on_curve_toggled (замыкание в `wire()`) | галочка файла: прочитать .vac и `Graph.add_history_curve(path, u, i, color)` / снять — `Graph.remove_history_curve(path)`; битый файл → `History.mark_error(path)` |
-| `History.primaryChanged(str)` | on_primary_changed (замыкание в `wire()`) | «Сделать основной»: `Session.set_active_config` на local_config.json этой папки (если есть) |
-| `History.workdirChanged(str)` | on_workdir_changed (замыкание в `wire()`) | «Рабочая папка…»: `Session.set_workdir(dir)` + запомнить в QSettings |
-| `Session.configChanged(dict)` | `ControllerWidget.apply_config_safe` | активный конфиг изменён на диске (QFileSystemWatcher): применить к полям в idle, во время измерения — отложить до stop |
+| `History.curveToggled(str, bool, QColor)` | on_curve_toggled (замыкание в `wire()`) | прочитать новый `data` или старые `u/i`, построить/снять кривую; битый файл → `History.mark_error(path)` |
+| `ControllerWidget.sampleStarted(str)` | замыкание `History.activate_dir`, `History.set_locked(True)` | создать папку образца, поднять и выделить жирным, запретить смену во время измерения |
+| `History.sampleActivated(str)` | `ControllerWidget.sample_edit.setText` | «Сделать активной»: имя образца берётся из папки, конфиг не загружается |
+| `Session.configChanged(dict)` | `ControllerWidget.apply_config_safe` | config.json изменён на диске: применить в idle, во время измерения — отложить до stop |
 | `ActualIV.channelChanged(str)` | см. также таблицу GUI → контроллер | виджет сам переключает отображаемый канал |
 
-Прямые вызовы внутри GUI-потока (не сигналы, разрешено — запрет касается
-только межпоточных вызовов): `ControllerWidget._collect_params()` →
-`PSWidget.get_contacts()` и `Session.sample_dir(sample)` при сборке dict
-старта (папка образца создаётся здесь); `apply_config()` →
-`PSWidget.set_contacts(a, b)`; смена имени образца →
-`Session.set_active_config(local_config, если есть)`. При старте
-`build_application()` вызывает `ControllerWidget._init_from_config()`
-(поля и лимиты из активного конфига в GUI).
+Прямые вызовы внутри GUI-потока: `ControllerWidget._collect_params()` →
+`PSWidget.get_contacts()` и `Session.sample_dir(sample)`; `apply_config()` →
+`PSWidget.set_contacts(a, b)`. При старте `build_application()` вызывает
+`ControllerWidget._init_from_config()` для применения config.json. Смена
+имени образца не переключает и не загружает local_config.
 
 ## Контроллер → драйверы (worker-поток, прямые вызовы)
 
@@ -145,47 +142,29 @@ waiting (досрочное завершение, в т.ч. с паузы).
 
 ## Сохранение данных (только Controller)
 
-- Рабочая папка запуска (ТЗ «Данные и сохранение»): аргумент `-d`
-  (`make run d=<имя>` — подпапка `demo/data/<имя>/`, абсолютный путь — как
-  есть) → последняя выбранная в GUI (QSettings) → `demo/data/`
-  (`DEFAULT_WORKDIR` в session.py, в `.gitignore`).
-- В рабочей папке — `config.json` (скелет параметров) и папки образцов
-  `<workdir>/<sample>/`, создаваемые при нажатии start. В папке образца —
-  `local_config.json` (копия config.json при первом старте этого образца)
-  и результаты измерений. Поля `sample` в конфигах нет.
-- Результат измерения — файл `.vac` (JSON внутри) в папке образца; имя
-  `YYYY-MM-DD_HH-MM-SS_<образец>_A<NN>_B<NN>.vac` (контакт — две цифры с
-  ведущим нулём: `A03_B04`). При коллизии в пределах одной секунды —
-  суффикс `_1`, `_2`, …
-- Содержимое .vac: `params` (sample, chipType, V1, V2, Vs, dt, i_max,
-  channel, contactA, contactB), массивы `u`, `i`, `saved_at`. Ключ
-  `i_max` — с замены термина compliance; файлы, сохранённые до переименования,
-  по этому ключу несовместимы. (Расширение `.vag` упразднено в пользу `.vac`.)
-- CSV и PNG не создаются (упразднены).
+- Рабочая папка пользовательского запуска — всегда `demo/data/`
+  (`DEFAULT_WORKDIR`, в `.gitignore`); CLI и GUI-переключатели отключены.
+- Папка `demo/data/<sample>/` создаётся и активируется при start. В ней —
+  `local_config.json` (создаётся, но автоматически не загружается) и `.vac`.
+- Имя результата: `YYYY-MM-DD_HH-MM-SS_<образец>_A<NN>_B<NN>.vac`, при
+  коллизии — `_1`, `_2`, …
+- Содержимое: `params`, относительные монотонные `started_at`/`saved_at`
+  (секунды от запуска программы), `columns: ["V", "I"]` и `data` — пары
+  строк V/I с шестью знаками после запятой в экспоненциальной записи.
+  Загрузка также поддерживает старые массивы `u`/`i`.
+- Сохранение выполняется при естественном конце, stop, i_max, ошибке
+  драйвера и потере соединения, включая пустой `data` после успешного start.
+- CSV и PNG не создаются.
 
 ## Проверка
 
-`demo/smoke_check.py` — программный headless-прогон (122 проверки) во
-временной рабочей папке (`tempfile`, `demo/data/` не засоряется):
-инициализация → config.json в рабочей папке, поля/лимиты GUI из конфига,
-папки образцов до start не создаются, start/stop погашены в idle →
-watcher: правка config.json из консоли подтягивается в GUI → шаг стрелок
-V1/V2 следует за Vs → межвиджетные связи (масштаб, канал) → тема/шрифт/рамки
-→ старт (TEST1, MD2, ±1 В, Vs=0.2, Δt=0.08, i_max=0.07): папка образца и
-local_config.json созданы → точки (stop активен и в measurements, и на
-паузе; правка local_config во время измерения откладывается) → pause →
-resume → stop → .vac по шаблону имени с датой, живая кривая очищена,
-отложенный конфиг применён → история (файл с авто-галочкой, кривая из
-файла, ленивое раскрытие папок, поиск-фильтр, «Сделать основной»,
-«Удалить из Истории» без удаления с диска, «Открыть в проводнике»
-(вызов с подменой, без реального окна), битый .vac помечается
-«(ошибка)», «Удалить с устройства» снимает кривую) → смена рабочей папки
-(session переключается, config.json создаётся, дерево перестраивается) →
-ручной stop посреди развёртки (TEST2, finished не эмитится, темп delay
-соблюдён) → естественный конец (TEST3, finished, idle, прогресс 100%) →
-авария i_max (TEST4, i_max=1 нА: экстренная остановка, данные сохранены,
-причина в GUI) → повторный start с тем же образцом (файлы добавляются в
-ту же папку) → shutdown по ТЗ. Запуск:
+`demo/smoke_check.py` — headless-прогон во временной папке (`tempfile`,
+`demo/data/` не засоряется). Покрывает полный цикл start/pause/resume/stop,
+фиксированный workdir, config.json, активную папку и её блокировку,
+отключение автозагрузки local_config, новый формат пар V/I и времени,
+прозрачные иконки, контекстные меню, ручной и естественный конец, i_max,
+сохранение при потере соединения и ошибке до первой точки, повторный start
+и shutdown. Запуск:
 
 ```bash
 QT_QPA_PLATFORM=offscreen .asp_env/bin/python demo/smoke_check.py

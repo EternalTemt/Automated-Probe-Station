@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from main import build_application  # noqa: E402
+from main import build_application, resolve_workdir  # noqa: E402
 from controller_widget import ControllerWidget  # noqa: E402
 from graph_widget import Graph  # noqa: E402
 from K2636B_widget import ActualIV  # noqa: E402
@@ -29,6 +29,12 @@ def check(cond: bool, what: str) -> None:
 
 def list_files(dir_path: str) -> set:
     return set(os.listdir(dir_path)) if os.path.isdir(dir_path) else set()
+
+
+def measurement_json_files(dir_path: str) -> list:
+    """Canonical .json измерения папки (config/local_config исключены)."""
+    return sorted(f for f in list_files(dir_path)
+                  if f.endswith(".json") and f not in ("config.json", "local_config.json"))
 
 
 class Smoke:
@@ -126,6 +132,24 @@ def step_config_startup(s: Smoke) -> None:
     check(not cw.sample_edit.text(), "старт: поле образца пустое")
     check(not cw.start_button.isEnabled(), "старт: start неактивен без имени образца")
     check(not cw.stop_button.isEnabled(), "старт: stop неактивен в idle")
+    from session import DEFAULT_WORKDIR
+    check(resolve_workdir() == DEFAULT_WORKDIR, "пользовательский запуск: всегда demo/data/")
+    h = s.window.findChild(History)
+    check(not hasattr(h, "workdir_button"), "кнопка выбора рабочей папки удалена")
+    check(h.add_folder_button.isEnabled(), "кнопка «Добавить папку…» сохранена")
+
+    psw = cw._ps_widget
+    check(psw.settings_dialog.isHidden(), "диалог настроек закрыт по умолчанию")
+    check(psw.diagnostics_content.isHidden(), "«Диагностика» закрыта по умолчанию")
+    check(not psw.port_edit.isVisibleTo(psw),
+          "порт не показывается на основной панели")
+    check(not psw.ping_button.isVisibleTo(psw),
+          "Ping не показывается на основной панели")
+    check("Настройки" in psw.settings_button.toolTip(),
+          "у кнопки ⚙ есть подсказка «Настройки»")
+    check(s.window.right_scroll.widgetResizable(),
+          "правая колонка прокручивается (QScrollArea widgetResizable)")
+    check(h.minimumHeight() >= 160, "у истории есть реальный minimumHeight")
 
 
 def step_watcher_idle_write(s: Smoke) -> None:
@@ -152,6 +176,15 @@ def step_set_params_full(s: Smoke) -> None:
     cw.i_max_spin.setValue(0.07)
     check(cw._ps_widget.combo_a.isEnabled(), "ячейки контактов доступны после выбора типа чипа")
     check(cw._ps_widget.combo_a.count() == 15, "диапазон MD2: 1..15")
+    psw = cw._ps_widget
+    row_y = {w.geometry().center().y()
+             for w in (psw.combo_a, psw.combo_b, psw.apply_button)}
+    check(len(row_y) == 1, "A, B и «Применить» расположены в одной строке")
+    cw._ps_widget.combo_a.showPopup()
+    cw._ps_widget.combo_a.activated.emit(0)
+    s.app.processEvents()
+    check(not cw._ps_widget.combo_a.view().isVisible(),
+          "список контактов автоматически закрывается после выбора")
     cw._ps_widget.combo_a.setCurrentText("3")
     cw._ps_widget.combo_b.setCurrentText("4")
 
@@ -161,9 +194,16 @@ def step_exercise_scale_and_channel(s: Smoke) -> None:
     s.cw.radio_log.click()
     check(s.graph._log_scale, "scaleChanged -> set_log_scale(True)")
     check(s.graph.plot_widget.getPlotItem().getViewBox().state["logMode"] == [False, True],
-          "лог-режим — через setLogMode оси (вид), не пересчёт значений")
+          "лог-режим — через setLogMode оси")
+    s.graph.add_point(0.0, -0.01)
+    check(list(s.graph.curve.getOriginalDataset()[1]) == [0.01],
+          "лог-режим: отрицательный ток отображается как |I|")
+    check(s.graph._i == [-0.01], "лог-режим: исходный ток со знаком сохранён")
     s.cw.radio_lin.click()
     check(not s.graph._log_scale, "scaleChanged -> set_log_scale(False)")
+    check(list(s.graph.curve.getOriginalDataset()[1]) == [-0.01],
+          "линейный режим: восстановлен исходный отрицательный ток")
+    s.graph.clear()
 
     s.aiv = s.window.findChild(ActualIV)
     aiv = s.aiv
@@ -175,16 +215,31 @@ def step_exercise_scale_and_channel(s: Smoke) -> None:
 
 
 def step_exercise_theme(s: Smoke) -> None:
-    """Проверить шрифт, рамки виджетов и переключение светлой/тёмной темы."""
+    """Проверить шрифт, рамки виджетов и переключение темы через меню."""
     from PySide6.QtWidgets import QGroupBox
     check(s.app.font().pointSize() >= 12, "базовый шрифт приложения >= 12 pt")
     check(isinstance(s.cw.parentWidget(), QGroupBox), "controller_widget в рамке QGroupBox")
     check(isinstance(s.graph.parentWidget(), QGroupBox), "graph в рамке QGroupBox")
-    check(s.window.theme_combo.isEnabled(), "селектор темы доступен")
-    s.window.theme_combo.setCurrentText("Тёмная")
+    titles = [box.title() for box in s.window.findChildren(QGroupBox)]
+    check("Оформление" not in titles, "отдельная рамка «Оформление» удалена")
+    check(s.window.theme_group.isExclusive(), "тема выбирается exclusive QActionGroup")
+    check(s.window.theme_actions["Светлая"].isChecked(),
+          "в меню отмечена текущая светлая тема")
+    s.window.theme_actions["Тёмная"].trigger()
+    s.app.processEvents()
+    check(s.window.current_theme == "Тёмная", "QAction переключил current_theme")
+    check(s.window.theme_actions["Тёмная"].isChecked(),
+          "отметка в QActionGroup перешла на тёмную тему")
     check("#2b2b2b" in s.app.styleSheet(), "тёмная тема применена (QSS)")
-    s.window.theme_combo.setCurrentText("Светлая")
+    s.window.theme_actions["Светлая"].trigger()
+    check(s.window.current_theme == "Светлая", "QAction вернул светлую тему")
+    check(s.window.theme_actions["Светлая"].isChecked(),
+          "отметка в QActionGroup вернулась на светлую тему")
     check("#f5f5f5" in s.app.styleSheet(), "светлая тема применена (QSS)")
+    for widget in (s.cw.sample_edit, s.cw.v1_spin, s.cw.v2_spin,
+                   s.cw.vs_spin, s.cw.dt_spin, s.cw.i_max_spin):
+        check(widget.height() >= widget.fontMetrics().height(),
+              f"поле {type(widget).__name__} не ниже fontMetrics")
 
 
 def step_start(s: Smoke) -> None:
@@ -204,13 +259,23 @@ def step_points_flow(s: Smoke) -> None:
     check(os.path.isdir(sample_dir), "папка образца создана при нажатии start")
     check(os.path.isfile(os.path.join(sample_dir, "local_config.json")),
           "local_config.json создан в папке образца при первом start")
+    h = s.window.findChild(History)
+    block = h._blocks[sample_dir]
+    check(h.tree.topLevelItem(0) is block, "активная папка поднята наверх при start")
+    check(block.font(0).bold(), "активная папка выделена жирным при start")
+    check(h._locked, "смена активной папки заблокирована во время измерения")
     s.cw.radio_log.click()
     check(s.graph._log_scale, "переключение в лог во время измерения")
     s.cw.radio_lin.click()
     check(not s.aiv.radio_a.isEnabled(), "выбор канала A/B заблокирован во время измерения")
     check(s.cw.progress_bar.value() > 0, "прогресс-бар идёт во время измерения")
-    check(s.window.theme_combo.isEnabled(), "селектор темы доступен во время измерения")
-    _rewrite_config(os.path.join(sample_dir, "local_config.json"), V1=-0.7)
+    check(s.window.theme_actions["Светлая"].isEnabled(),
+          "пункт меню темы доступен во время измерения")
+    psw = s.cw._ps_widget
+    _wait_for(lambda: psw._confirmed is not None,
+              "подтверждение коммутации пришло от worker-потока")
+    check("Симуляция: A3" in psw.confirmed_label.text(),
+          f"в симуляции подтверждение явно не аппаратное: {psw.confirmed_label.text()!r}")
 
 
 def step_pause(s: Smoke) -> None:
@@ -222,6 +287,8 @@ def step_paused(s: Smoke) -> None:
     check(s.cw.start_button.text() == "resume", "кнопка стала «resume»")
     check(s.cw.stop_button.isEnabled(), "stop активен на паузе (досрочное завершение)")
     check(not s.k.outputA, "на паузе output=0 (напряжение снято с образца)")
+    check(s.window.findChild(History)._locked,
+          "смена активной папки заблокирована на паузе")
     s._paused_count = s.graph.points_count()
 
 
@@ -253,31 +320,67 @@ def step_after_stop(s: Smoke) -> None:
     check(s.cw.v1_spin.isEnabled(), "поля разблокированы после остановки")
     check(not s.k.outputA, "после stop output=0")
     check(s.aiv.radio_a.isEnabled(), "выбор канала разблокирован после остановки")
-    check(s.cw.v1_spin.value() == -0.7,
-          "watcher: правка local_config во время измерения применена после stop")
+    check(not s.window.findChild(History)._locked,
+          "смена активной папки разблокирована после stop")
+    check(s.cw.v1_spin.value() == -1.0,
+          "local_config не применяется при смене образца и после stop")
 
     sample_dir = os.path.join(s.workdir, "TEST1")
-    vacs = [f for f in list_files(sample_dir) if f.endswith(".vac")]
-    check(len(vacs) == 1, f"появился ровно один .vac: {vacs}")
-    only = vacs[0]
-    s._vac_path = os.path.join(sample_dir, only)
+    files = measurement_json_files(sample_dir)
+    check(len(files) == 1, f"появился ровно один .json измерения: {files}")
+    only = files[0]
+    s._data_path = os.path.join(sample_dir, only)
 
-    check(re.match(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_TEST1_A03_B04(_\d+)?\.vac$",
+    check(re.match(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_TEST1_A03_B04(_\d+)?\.json$",
                    only) is not None,
-          f"имя .vac по шаблону с датой: {only}")
+          f"имя .json по шаблону с датой: {only}")
 
-    with open(s._vac_path, encoding="utf-8") as f:
+    with open(s._data_path, encoding="utf-8") as f:
         d = json.load(f)
-    p = d["params"]
-    for key in ("sample", "chipType", "V1", "V2", "Vs", "dt", "i_max",
-                "channel", "contactA", "contactB"):
-        check(key in p, f".vac params содержит {key}")
-    check(p["sample"] == "TEST1" and p["chipType"] == "MD2", ".vac: sample/chipType")
-    check(p["contactA"] == 3 and p["contactB"] == 4, ".vac: контакты в параметрах")
-    check(p["channel"] == "A", ".vac: канал развёртки A")
-    check(p["V1"] == -1.0 and p["V2"] == 1.0 and p["Vs"] == 0.2 and p["dt"] == 0.08,
-          ".vac: параметры развёртки (с момента start, не watcher)")
-    check(len(d["u"]) > 0 and len(d["i"]) == len(d["u"]), ".vac: массивы точек")
+    check(d["schema_version"] == 1, "canonical .json: schema_version=1")
+    check(set(d) == {"schema_version", "sample", "settings", "timing", "results"},
+          "canonical .json: точный набор разделов верхнего уровня")
+    sample = d["sample"]
+    check(set(sample) == {"name", "chip_type", "contacts"},
+          "canonical .json: точный набор полей sample")
+    check(sample["name"] == "TEST1" and sample["chip_type"] == "MD2",
+          "canonical .json: sample.name/chip_type")
+    check(sample["contacts"] == {"A": 3, "B": 4},
+          "canonical .json: контакты A/B")
+    settings = d["settings"]
+    check(set(settings) == {"channel", "start_voltage_V", "end_voltage_V",
+                            "voltage_step_V", "delay_s", "current_limit_A"},
+          "canonical .json: точный набор settings")
+    check(settings["channel"] == "A", "canonical .json: канал развёртки A")
+    check(settings["start_voltage_V"] == -1.0
+          and settings["end_voltage_V"] == 1.0
+          and settings["voltage_step_V"] == 0.2
+          and settings["delay_s"] == 0.08
+          and settings["current_limit_A"] == 0.07,
+          "canonical .json: параметры развёртки (снимок start, не watcher)")
+    timing = d["timing"]
+    check(set(timing) == {"started_since_app_launch_s",
+                          "saved_since_app_launch_s"},
+          "canonical .json: точный набор timing")
+    check(0 <= timing["started_since_app_launch_s"]
+          <= timing["saved_since_app_launch_s"],
+          "canonical .json: время start/save — секунды от запуска программы")
+    results = d["results"]
+    check(set(results) == {"point_count", "points"},
+          "canonical .json: точный набор results")
+    check(isinstance(results["point_count"], int)
+          and not isinstance(results["point_count"], bool),
+          "canonical .json: point_count — целое JSON-число")
+    check(results["point_count"] == len(results["points"]) > 0,
+          "canonical .json: point_count совпадает с числом точек")
+    check(all(set(p) == {"voltage_V", "current_A"} for p in results["points"]),
+          "canonical .json: у каждой точки только voltage_V/current_A")
+    check(all(isinstance(p["voltage_V"], (int, float))
+              and not isinstance(p["voltage_V"], bool)
+              and isinstance(p["current_A"], (int, float))
+              and not isinstance(p["current_A"], bool)
+              for p in results["points"]),
+          "canonical .json: U/I — реальные JSON-числа, не строки")
 
     check(s.graph.points_count() == 0, "после stop живая кривая очищена")
 
@@ -288,8 +391,9 @@ def step_exercise_history(s: Smoke) -> None:
     check(h is not None, "виджет истории присутствует в окне")
     s.history = h
 
-    check(s._vac_path in h._items, "история: свежий .vac появился в списке после stop")
-    item = h._items[s._vac_path]
+    check(s._data_path in h._items,
+          "история: свежий canonical .json появился в списке после stop")
+    item = h._items[s._data_path]
     block = item.parent()
     check(item.checkState(0) == Qt.CheckState.Checked,
           "история: галочка свежего файла прожата автоматически")
@@ -299,6 +403,7 @@ def step_exercise_history(s: Smoke) -> None:
     check(not item.icon(0).isNull(), "история: цветной квадрат у отмеченного файла")
     item.setCheckState(0, Qt.CheckState.Unchecked)
     check(s.graph.history_curve_count() == 0, "история: снятие галочки убрало кривую")
+    check(not item.icon(0).isNull(), "история: при снятой галочке остаётся прозрачная иконка")
     item.setCheckState(0, Qt.CheckState.Checked)
     check(s.graph.history_curve_count() == 1, "история: повторная галочка вернула кривую")
 
@@ -309,14 +414,42 @@ def step_exercise_history(s: Smoke) -> None:
         json.dump({"params": {}, "u": [0.0, 1.0], "i": [0.0, 0.1]}, f)
     with open(os.path.join(alpha, "local_config.json"), "w", encoding="utf-8") as f:
         json.dump({"values": {"V1": -0.55}}, f)
+    with open(os.path.join(alpha, "arbitrary.json"), "w", encoding="utf-8") as f:
+        json.dump({"note": "not a measurement"}, f)
+    malformed_path = os.path.join(
+        alpha, "2026-01-01_00-00-01_BROKEN_A01_B02.json")
+    with open(malformed_path, "w", encoding="utf-8") as f:
+        json.dump({"schema_version": 1, "results": {
+            "point_count": 1,
+            "points": [{"voltage_V": "ноль", "current_A": 0.0}],
+        }}, f)
     alpha_block = h._add_block(alpha)
     check(alpha_block.childCount() == 1
           and alpha_block.child(0).text(0) == "…",
           "история: папка добавлена без сканирования вглубь (ленивый блок)")
     alpha_block.setExpanded(True)
-    check(any(alpha_block.child(j).text(0).endswith(".vac")
-              for j in range(alpha_block.childCount())),
+    child_texts = [alpha_block.child(j).text(0)
+                   for j in range(alpha_block.childCount())]
+    check(any(text.endswith(".vac") for text in child_texts),
           "история: раскрытие папки сканирует её (веточное ветвление)")
+    check(any(text.endswith(".json") for text in child_texts),
+          "история: canonical .json найден при сканировании папки")
+    check(all("local_config.json" not in text and "arbitrary.json" not in text
+              for text in child_texts),
+          "история: конфиг и произвольный JSON не попали в дерево")
+    legacy_path = os.path.join(alpha, "2026-01-01_00-00-00_asrv_DD05_A01_B02.vac")
+    legacy_item = h._items[legacy_path]
+    legacy_item.setCheckState(0, Qt.CheckState.Checked)
+    check(s.graph.history_curve_count() == 2,
+          "история: старый формат u/i по-прежнему читается")
+    legacy_item.setCheckState(0, Qt.CheckState.Unchecked)
+
+    malformed_item = h._items[malformed_path]
+    malformed_item.setCheckState(0, Qt.CheckState.Checked)
+    check(s.graph.history_curve_count() == 1,
+          "история: невалидный canonical .json не дал кривую")
+    check("(ошибка)" in malformed_item.text(0),
+          "история: невалидный canonical .json помечен «(ошибка)»")
 
     h.search_edit.setText("dd05")
     check(not alpha_block.isHidden(), "поиск: папка по подстроке имени видна")
@@ -324,14 +457,20 @@ def step_exercise_history(s: Smoke) -> None:
     h.search_edit.setText("")
     check(not block.isHidden(), "поиск: очистка строки вернула все папки")
 
-    h._move_block_to_top(alpha)
+    orig_exec = History._exec_menu
+    History._exec_menu = lambda self, menu, pos: menu.actions()[0]
+    try:
+        h._on_context_menu(h.tree.visualItemRect(alpha_block).center())
+    finally:
+        History._exec_menu = orig_exec
     check(h.tree.topLevelItem(0) is alpha_block,
-          "«Сделать основной»: папка поднята наверх")
-    h.primaryChanged.emit(alpha)
-    from session import Session
-    sess = s.cw._session
-    check(sess.active_config == os.path.join(alpha, "local_config.json"),
-          "«Сделать основной»: watcher переключён на local_config этой папки")
+          "«Сделать активной»: папка поднята наверх")
+    check(alpha_block.font(0).bold() and not block.font(0).bold(),
+          "«Сделать активной»: жирным выделена только выбранная папка")
+    check(s.cw.sample_edit.text() == "ALPHA_DD05",
+          "«Сделать активной»: имя образца взято из папки")
+    check(s.cw.v1_spin.value() == -1.0,
+          "«Сделать активной»: local_config не загружается")
     h._forget_block(alpha_block)
     check(h.tree.indexOfTopLevelItem(alpha_block) == -1,
           "«Удалить из Истории»: папка убрана из дерева")
@@ -360,29 +499,10 @@ def step_exercise_history(s: Smoke) -> None:
     check(s.graph.history_curve_count() == 1, "история: битый .vac не дал кривую")
     check("(ошибка)" in broken_item.text(0), "история: битый .vac помечен «(ошибка)»")
 
-    h._delete([s._vac_path, broken])
-    check(not os.path.exists(s._vac_path), "история: файл удалён с диска")
-    check(s._vac_path not in h._items, "история: файл удалён из списка")
+    h._delete([s._data_path, broken])
+    check(not os.path.exists(s._data_path), "история: файл удалён с диска")
+    check(s._data_path not in h._items, "история: файл удалён из списка")
     check(s.graph.history_curve_count() == 0, "история: кривая удалённого файла снята")
-
-
-def step_workdir_switch(s: Smoke) -> None:
-    """Смена рабочей папки из GUI: дерево и session перестраиваются."""
-    h = s.history
-    sess = s.cw._session
-    other = tempfile.mkdtemp(prefix="aps_smoke_other_")
-    h.set_workdir(other)
-    h.workdirChanged.emit(other)
-    check(sess.workdir == os.path.abspath(other), "рабочая папка: session переключена")
-    check(os.path.isfile(os.path.join(other, "config.json")),
-          "рабочая папка: config.json создан в новой папке")
-    check(h.tree.topLevelItemCount() == 0, "рабочая папка: дерево пустой папки пусто")
-    h.set_workdir(s.workdir)
-    h.workdirChanged.emit(s.workdir)
-    check(sess.workdir == os.path.abspath(s.workdir),
-          "рабочая папка: возврат в исходную")
-    check(h.tree.topLevelItemCount() >= 1,
-          "рабочая папка: дерево перестроено (папка TEST1 снова в списке)")
 
 
 def step_set_params_mid(s: Smoke) -> None:
@@ -418,11 +538,11 @@ def step_after_stop_mid(s: Smoke) -> None:
         intervals = [b - a for a, b in zip(s._times, s._times[1:])]
         check(min(intervals) >= 0.9 * 0.05,
               f"темп delay соблюдён: интервалы {[round(x, 3) for x in intervals]} >= 0.045 с")
-    vacs = [f for f in list_files(os.path.join(s.workdir, "TEST2")) if f.endswith(".vac")]
-    check(len(vacs) == 1, f"ручной stop сохранил данные в папку TEST2: {vacs}")
-    with open(os.path.join(s.workdir, "TEST2", vacs[0]), encoding="utf-8") as f:
+    files = measurement_json_files(os.path.join(s.workdir, "TEST2"))
+    check(len(files) == 1, f"ручной stop сохранил данные в папку TEST2: {files}")
+    with open(os.path.join(s.workdir, "TEST2", files[0]), encoding="utf-8") as f:
         d = json.load(f)
-    check(d["params"]["sample"] == "TEST2", ".vac сегмента 2: sample=TEST2")
+    check(d["sample"]["name"] == "TEST2", "canonical .json сегмента 2: sample=TEST2")
 
 
 def step_set_params_short(s: Smoke) -> None:
@@ -454,8 +574,8 @@ def step_wait_natural_end(s: Smoke) -> None:
     check(s.c.state == "idle", "после естественного конца развёртки — idle")
     check(not s.k.outputA, "после естественного конца output=0")
     check(s.cw.progress_bar.value() == 100, "прогресс 100% после естественного конца")
-    vacs = [f for f in list_files(os.path.join(s.workdir, "TEST3")) if f.endswith(".vac")]
-    check(len(vacs) == 1, f"третий эксперимент сохранён в папку TEST3: {vacs}")
+    files = measurement_json_files(os.path.join(s.workdir, "TEST3"))
+    check(len(files) == 1, f"третий эксперимент сохранён в папку TEST3: {files}")
 
 
 def step_set_params_emergency(s: Smoke) -> None:
@@ -488,8 +608,8 @@ def step_after_emergency(s: Smoke) -> None:
           f"авария i_max: причина показана в GUI ({s.cw.status_label.text()!r})")
     check(s.c.state == "idle", "авария i_max: контроллер вернулся в idle")
     check(not s.k.outputA, "авария i_max: output=0")
-    vacs = [f for f in list_files(os.path.join(s.workdir, "TEST4")) if f.endswith(".vac")]
-    check(len(vacs) == 1, f"авария i_max: данные сохранены в папку TEST4: {vacs}")
+    files = measurement_json_files(os.path.join(s.workdir, "TEST4"))
+    check(len(files) == 1, f"авария i_max: данные сохранены в папку TEST4: {files}")
 
 
 def step_start_emergency_repeat(s: Smoke) -> None:
@@ -499,15 +619,63 @@ def step_start_emergency_repeat(s: Smoke) -> None:
 
 def step_after_emergency_repeat(s: Smoke) -> None:
     for _ in range(100):
-        vacs = [f for f in list_files(os.path.join(s.workdir, "TEST4"))
-                if f.endswith(".vac")]
-        if len(vacs) == 2:
+        files = measurement_json_files(os.path.join(s.workdir, "TEST4"))
+        if len(files) == 2:
             break
         time.sleep(0.1)
         s.app.processEvents()
-    check(len(vacs) == 2,
-          f"повторный start с тем же образцом: файлы добавлены в ту же папку: {vacs}")
+    check(len(files) == 2,
+          f"повторный start с тем же образцом: файлы добавлены в ту же папку: {files}")
     check(s.c.state == "idle", "повторная авария: контроллер в idle")
+
+
+def step_set_params_connection_error(s: Smoke) -> None:
+    s.cw.sample_edit.setText("ERROR_DATA")
+    s.cw.v1_spin.setValue(-0.2)
+    s.cw.v2_spin.setValue(0.2)
+    s.cw.vs_spin.setValue(0.2)
+    s.cw.dt_spin.setValue(0.02)
+    s.cw.i_max_spin.setValue(0.07)
+    s.cw.start_button.click()
+
+
+def step_connection_error(s: Smoke) -> None:
+    check(len(s.c._u) > 0, "перед потерей соединения есть измеренные точки")
+    s.k.connectionLost.emit()
+
+
+def step_after_connection_error(s: Smoke) -> None:
+    check(s.c.state == "idle", "потеря соединения: контроллер в idle")
+    files = measurement_json_files(os.path.join(s.workdir, "ERROR_DATA"))
+    check(len(files) == 1, "потеря соединения: результат сохранён")
+    with open(os.path.join(s.workdir, "ERROR_DATA", files[0]), encoding="utf-8") as f:
+        d = json.load(f)
+    results = d["results"]
+    check(results["point_count"] == len(results["points"]) > 0,
+          "потеря соединения: все накопленные точки записаны")
+    check(d["timing"]["started_since_app_launch_s"]
+          <= d["timing"]["saved_since_app_launch_s"],
+          "потеря соединения: сохранены метки времени")
+
+
+def step_start_empty_error(s: Smoke) -> None:
+    s.cw.sample_edit.setText("ERROR_EMPTY")
+    s.cw.start_button.click()
+    s.k.error.emit("ошибка до первой точки")
+
+
+def step_after_empty_error(s: Smoke) -> None:
+    files = measurement_json_files(os.path.join(s.workdir, "ERROR_EMPTY"))
+    check(len(files) == 1, "ошибка до первой точки: файл всё равно создан")
+    with open(os.path.join(s.workdir, "ERROR_EMPTY", files[0]), encoding="utf-8") as f:
+        d = json.load(f)
+    check(d["results"]["points"] == [] and d["results"]["point_count"] == 0,
+          "ошибка до первой точки: пустое измерение (0 точек)")
+    check(d["sample"]["name"] == "ERROR_EMPTY",
+          "ошибка до первой точки: параметры образца сохранены")
+    check(d["timing"]["started_since_app_launch_s"]
+          <= d["timing"]["saved_since_app_launch_s"],
+          "ошибка до первой точки: метки времени сохранены")
 
 
 def main() -> int:
@@ -542,8 +710,7 @@ def main() -> int:
         .then(0, step_stop) \
         .then(600, step_after_stop) \
         .then(0, step_exercise_history) \
-        .then(100, step_workdir_switch) \
-        .then(0, step_set_params_mid) \
+        .then(100, step_set_params_mid) \
         .then(0, step_start_mid) \
         .then(130, step_stop_mid) \
         .then(500, step_after_stop_mid) \
@@ -554,7 +721,12 @@ def main() -> int:
         .then(0, step_start_emergency) \
         .then(0, step_after_emergency) \
         .then(100, step_start_emergency_repeat) \
-        .then(0, step_after_emergency_repeat)
+        .then(0, step_after_emergency_repeat) \
+        .then(100, step_set_params_connection_error) \
+        .then(120, step_connection_error) \
+        .then(300, step_after_connection_error) \
+        .then(0, step_start_empty_error) \
+        .then(300, step_after_empty_error)
 
     s.run(after)
 

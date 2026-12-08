@@ -1,7 +1,6 @@
-structure_of_proj.md
 Test/
 reference/
-
+.DS_Store
 __pycache__/
 *.py[cod]
 .asp_env/
@@ -9,7 +8,8 @@ __pycache__/
 *_ui.py
 *_rc.py
 
-data/
+demo/data/
 .pytest_cache/
 .idea/
 .vscode/
+build/

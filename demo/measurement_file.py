@@ -29,6 +29,9 @@ Canonical schema v1 (all numbers are real JSON numbers, not strings)::
       }
     }
 
+``sample.contacts`` values are integers for ordinary contacts; OP2 may also use
+the named strings ``AC1``/``BC2`` for its common contact (schema is unchanged).
+
 Units: voltage in volts (V), current in amperes (A), time in seconds since the
 application launch (monotonic clock, never wall-clock dates).  Values are kept
 as Python ``float`` so binary64 precision of the measured ``_u``/``_i`` samples
@@ -47,6 +50,8 @@ import re
 import tempfile
 from dataclasses import dataclass
 
+import contact_mapping
+
 DATA_EXT = ".json"
 LEGACY_DATA_EXT = ".vac"
 MEASUREMENT_EXTENSIONS = (DATA_EXT, LEGACY_DATA_EXT)
@@ -54,13 +59,12 @@ SCHEMA_VERSION = 1
 
 CONFIG_FILENAMES = frozenset({"config.json", "local_config.json"})
 
-# Static saved-model ranges (not the mutable runtime config limits).
-CHIP_CONTACT_RANGES = {"MD2": (1, 15), "OP2": (1, 13)}
-
 # Fallback discriminator for unparsable JSON whose name matches the generated
-# measurement template: <date>_<time>_<sample>_Axx_Bxx[_n].json
+# measurement template: <date>_<time>_<sample>_Axx_Bxx[_n].json or the named
+# special contacts AC1/BC2 used for OP2 (e.g. ..._AC1_B03.json).
 _MEASUREMENT_NAME_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_.+_A\d+_B\d+(?:_\d+)?\.json$",
+    r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_.+"
+    r"_(?:A\d+|AC1)_(?:B\d+|BC2)(?:_\d+)?\.json$",
     re.IGNORECASE,
 )
 
@@ -180,16 +184,18 @@ def _validate_canonical(document: dict) -> dict:
     sample = _require_mapping(document.get("sample"), "sample")
     name = _require_str(sample.get("name"), "sample.name")
     chip_type = _require_str(sample.get("chip_type"), "sample.chip_type")
-    if chip_type not in CHIP_CONTACT_RANGES:
+    if chip_type not in contact_mapping.CHIP_TYPES:
         raise MeasurementError(f"sample.chip_type: неизвестный тип чипа {chip_type!r}")
     contacts = _require_mapping(sample.get("contacts"), "sample.contacts")
-    contact_a = _require_int(contacts.get("A"), "sample.contacts.A")
-    contact_b = _require_int(contacts.get("B"), "sample.contacts.B")
-    lo, hi = CHIP_CONTACT_RANGES[chip_type]
-    if not (lo <= contact_a <= hi and lo <= contact_b <= hi):
-        raise MeasurementError(
-            f"sample.contacts: вне диапазона {chip_type} ({lo}..{hi}): "
-            f"A={contact_a}, B={contact_b}")
+    try:
+        # Исторические schema1 файлы OP2 могли писать общий контакт как 16;
+        # читаем их без миграции и не перезаписываем документ.
+        contact_mapping.normalize_chip_contact(
+            chip_type, "A", contacts.get("A"), legacy_16=True)
+        contact_mapping.normalize_chip_contact(
+            chip_type, "B", contacts.get("B"), legacy_16=True)
+    except contact_mapping.ContactError as e:
+        raise MeasurementError(f"sample.contacts: {e}") from e
 
     settings = _require_mapping(document.get("settings"), "settings")
     channel = settings.get("channel")
@@ -262,14 +268,23 @@ def build_document(*, sample: str, chip_type: str, contacts: dict,
     contacts = _require_mapping(contacts, "contacts")
     settings = _require_mapping(settings, "settings")
     timing = _require_mapping(timing, "timing")
+    try:
+        # Свежие данные всегда пишутся именами: OP2 A=16 -> 'AC1',
+        # B=16 -> 'BC2'; обычные контакты остаются целыми.
+        contact_a = contact_mapping.normalize_chip_contact(
+            chip_type, "A", contacts.get("A"), legacy_16=True)
+        contact_b = contact_mapping.normalize_chip_contact(
+            chip_type, "B", contacts.get("B"), legacy_16=True)
+    except contact_mapping.ContactError as e:
+        raise MeasurementError(f"contacts: {e}") from e
     document = {
         "schema_version": SCHEMA_VERSION,
         "sample": {
             "name": sample,
             "chip_type": chip_type,
             "contacts": {
-                "A": _require_int(contacts.get("A"), "contacts.A"),
-                "B": _require_int(contacts.get("B"), "contacts.B"),
+                "A": contact_a,
+                "B": contact_b,
             },
         },
         "settings": {

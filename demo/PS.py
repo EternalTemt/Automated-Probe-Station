@@ -1,6 +1,8 @@
 import serial
 from PySide6.QtCore import QObject, Signal, Slot
 
+import contact_mapping
+
 # Явные режимы: SIMULATION не трогает порты, SERIAL работает с реальной платой.
 MODE_SIMULATION = "SIMULATION"
 MODE_SERIAL = "SERIAL"
@@ -16,7 +18,8 @@ class PS(QObject):
     По умолчанию включён явный SIMULATION: порт не открывается автоматически.
     """
 
-    contactsChanged = Signal(int, int)
+    contactsChanged = Signal(int, int)  # физические контакты платы
+    chipContactsChanged = Signal(str, object, object)  # тип чипа + логическая пара
     released = Signal()
     error = Signal(str)
 
@@ -26,7 +29,7 @@ class PS(QObject):
     statusReceived = Signal(str)
     operationFinished = Signal(str, bool)
 
-    MAX_CONTACT = 15
+    MAX_CONTACT = contact_mapping.BOARD_MAX
 
     def __init__(self, parent=None, debug: bool = False):
         super().__init__(parent)
@@ -160,43 +163,54 @@ class PS(QObject):
         self._log(f"RX: {text}")
         return text
 
-    def _parse_contacts(self, a, b) -> tuple[int, int] | None:
-        try:
-            a, b = int(a), int(b)
-        except (TypeError, ValueError):
-            self._error(f"PS: неверные номера контактов: a={a!r}, b={b!r}")
-            return None
-        if not (1 <= a <= self.MAX_CONTACT and 1 <= b <= self.MAX_CONTACT):
-            self._error(
-                f"PS: контакты вне диапазона 1..{self.MAX_CONTACT}: a={a}, b={b}"
-            )
-            return None
-        return a, b
+    def set_contacts(self, a, b, chip_type: str = "MD2") -> bool:
+        """Скоммутировать логические контакты чипа; True после SET-ACK.
 
-    def set_contacts(self, a: int, b: int) -> bool:
-        """Скоммутировать контакты a/b; True только после подтверждения."""
-        parsed = self._parse_contacts(a, b)
-        if parsed is None:
+        Логическая пара проверяется и один раз переводится в физические
+        контакты платы через ``contact_mapping``.  В порт уходит именно
+        физическая команда ``SET <board_a> <board_b>``; GUI получает обратно
+        логическую пару сигналом ``chipContactsChanged``.
+        """
+        try:
+            logical_a, logical_b = contact_mapping.normalize_pair(
+                chip_type, a, b, legacy_16=True)
+            board_a, board_b = contact_mapping.to_board(
+                chip_type, a, b, legacy_16=True)
+        except contact_mapping.ContactError as e:
+            self._error(f"PS: {e}")
             return False
-        a, b = parsed
+
+        if not (self.MAX_CONTACT >= board_a >= 1
+                and self.MAX_CONTACT >= board_b >= 1):
+            self._error(
+                f"PS: физические контакты вне диапазона 1..{self.MAX_CONTACT}: "
+                f"a={board_a}, b={board_b}"
+            )
+            return False
 
         if self.mode == MODE_SIMULATION:
             if not self.connected:
                 self._error("PS: станция не подключена (SIMULATION отключён)")
                 return False
-            self._contacts = (a, b)
-            self._log(f"PS: SIMULATION, контакты A={a} B={b}")
-            self.contactsChanged.emit(a, b)
+            self._contacts = (board_a, board_b)
+            self._log(
+                f"PS: SIMULATION, {chip_type} "
+                f"A={contact_mapping.format_contact('A', logical_a)} "
+                f"B={contact_mapping.format_contact('B', logical_b)} -> "
+                f"board A={board_a} B={board_b}")
+            self.contactsChanged.emit(board_a, board_b)
+            self.chipContactsChanged.emit(chip_type, logical_a, logical_b)
             return True
 
         if not self.connected or self._serial is None:
             self._error(
-                f"PS: serial-порт не подключён; ROUTE {a} {b} не отправлена"
+                f"PS: serial-порт не подключён; SET {board_a} {board_b} "
+                "не отправлена"
             )
             return False
 
-        command = f"ROUTE {a} {b}"
-        expected = f"OK: ROUTE A{a} B{b}"
+        command = f"SET {board_a} {board_b}"
+        expected = f"OK: SET A{board_a} B{board_b}"
         try:
             response = self._transact(command)
         except Exception as e:  # noqa: BLE001 — сбой порта не должен вешать busy
@@ -209,15 +223,20 @@ class PS(QObject):
             )
             return False
 
-        self._contacts = (a, b)
-        self._log(f"PS: коммутация подтверждена A={a} B={b}")
-        self.contactsChanged.emit(a, b)
+        self._contacts = (board_a, board_b)
+        self._log(
+            f"PS: коммутация подтверждена {chip_type} "
+            f"A={contact_mapping.format_contact('A', logical_a)} "
+            f"B={contact_mapping.format_contact('B', logical_b)} "
+            f"(board A={board_a} B={board_b})")
+        self.contactsChanged.emit(board_a, board_b)
+        self.chipContactsChanged.emit(chip_type, logical_a, logical_b)
         return True
 
-    @Slot(int, int)
-    def apply_contacts(self, a: int, b: int) -> None:
-        """Ручное применение выбранной пары из GUI."""
-        ok = self.set_contacts(a, b)
+    @Slot(str, object, object)
+    def apply_contacts(self, chip_type: str, a, b) -> None:
+        """Ручное применение выбранной логической пары из GUI."""
+        ok = self.set_contacts(a, b, chip_type)
         self.operationFinished.emit("apply", ok)
 
     @Slot()

@@ -288,8 +288,8 @@ class ControllerWidget(QWidget):
             (self.radio_md2 if chip == "MD2" else self.radio_op2).setChecked(True)
             self.chipTypeChanged.emit(chip)
             if self._ps_widget is not None:
-                self._ps_widget.set_contacts(int(values["contactA"]),
-                                             int(values["contactB"]))
+                self._ps_widget.set_contacts(values["contactA"],
+                                             values["contactB"])
 
         log_scale = values.get("scale") == "log"
         (self.radio_log if log_scale else self.radio_lin).setChecked(True)

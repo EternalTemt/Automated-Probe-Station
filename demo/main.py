@@ -150,7 +150,7 @@ def wire(app, controller, k2636b, ps, window, graph, history,
     ps_widget.requestApply.connect(ps.apply_contacts, QC)
     ps.modeChanged.connect(ps_widget.on_mode_changed, QC)
     ps.connectionChanged.connect(ps_widget.on_connection_changed, QC)
-    ps.contactsChanged.connect(ps_widget.on_contacts_changed, QC)
+    ps.chipContactsChanged.connect(ps_widget.on_chip_contacts_changed, QC)
     ps.logMessage.connect(ps_widget.on_log, QC)
     ps.statusReceived.connect(ps_widget.on_status, QC)
     ps.error.connect(ps_widget.on_error, QC)

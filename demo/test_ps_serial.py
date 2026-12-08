@@ -117,29 +117,29 @@ class PSSerialTests(unittest.TestCase):
         self.assertEqual(self.contacts, [])
         self.assertTrue(self.errors)
 
-    def test_route_command_and_ack_are_exact(self):
-        serial_cls = fake_serial_class([b"PONG\n", b"OK: ROUTE A1 B1\n"])
+    def test_set_command_and_ack_are_exact(self):
+        serial_cls = fake_serial_class([b"PONG\n", b"OK: SET A1 B1\n"])
         with mock.patch.object(PS_module.serial, "Serial", serial_cls):
             self.ps.connect_port("COM7")
             ok = self.ps.set_contacts(1, 1)
 
         device = serial_cls.instances[0]
         self.assertTrue(ok)
-        self.assertEqual(device.writes, [b"PING\n", b"ROUTE 1 1\n"])
+        self.assertEqual(device.writes, [b"PING\n", b"SET 1 1\n"])
         self.assertEqual(self.contacts, [(1, 1)])
         self.assertFalse(self.errors)
 
-    def test_route_ack_mismatch_fails(self):
-        serial_cls = fake_serial_class([b"PONG\n", b"OK: ROUTE A1 B2\n"])
+    def test_set_ack_mismatch_fails(self):
+        serial_cls = fake_serial_class([b"PONG\n", b"OK: SET A1 B2\n"])
         with mock.patch.object(PS_module.serial, "Serial", serial_cls):
             self.ps.connect_port("COM7")
             ok = self.ps.set_contacts(1, 1)
 
         self.assertFalse(ok)
         self.assertEqual(self.contacts, [])
-        self.assertTrue(any("ROUTE 1 1" in e for e in self.errors))
+        self.assertTrue(any("SET 1 1" in e for e in self.errors))
 
-    def test_route_timeout_fails(self):
+    def test_set_timeout_fails(self):
         serial_cls = fake_serial_class([b"PONG\n", b""])
         with mock.patch.object(PS_module.serial, "Serial", serial_cls):
             self.ps.connect_port("COM7")
@@ -218,7 +218,7 @@ class PSWidgetGuiTests(unittest.TestCase):
         self.cw.sample_edit.setText("TEST")
         self.requests = []
         self.ps_widget.requestApply.connect(
-            lambda a, b: self.requests.append(("apply", a, b)))
+            lambda chip, a, b: self.requests.append(("apply", chip, a, b)))
         self.ps_widget.requestConnect.connect(
             lambda p: self.requests.append(("connect", p)))
         self.ps_widget.requestSimulation.connect(
@@ -233,7 +233,7 @@ class PSWidgetGuiTests(unittest.TestCase):
         self.ps_widget.deleteLater()
         self.tmp.cleanup()
 
-    def test_selection_emits_nothing_and_apply_routes_params(self):
+    def test_selection_emits_nothing_and_apply_sets_params(self):
         self.ps_widget.combo_a.setCurrentText("3")
         self.ps_widget.combo_b.setCurrentText("4")
         QApplication.processEvents()
@@ -241,7 +241,7 @@ class PSWidgetGuiTests(unittest.TestCase):
         self.assertTrue(self.cw.start_button.isEnabled())
 
         self.ps_widget.apply_button.click()
-        self.assertEqual(self.requests, [("apply", 3, 4)])
+        self.assertEqual(self.requests, [("apply", "MD2", 3, 4)])
         self.assertTrue(self.ps_widget.is_busy())
         self.assertFalse(self.cw.start_button.isEnabled())
         self.assertFalse(self.ps_widget.apply_button.isEnabled())
@@ -320,7 +320,7 @@ class PSWidgetGuiTests(unittest.TestCase):
         self.assertFalse(psw.confirmed_label.isVisible(),
                          "выбор пары сам по себе не считается подтверждением")
 
-        psw.on_contacts_changed(3, 4)
+        psw.on_chip_contacts_changed("MD2", 3, 4)
         self.assertTrue(psw.confirmed_label.isVisible())
         text = psw.confirmed_label.text()
         self.assertIn("Симуляция: A3", text)
@@ -330,12 +330,12 @@ class PSWidgetGuiTests(unittest.TestCase):
         psw.combo_b.setCurrentText("6")
         self.assertIn("A3", psw.confirmed_label.text(),
                       "смена выбора не подменяет подтвержденную пару")
-        self.assertEqual(self.requests, [], "выбор не отправляет команды ROUTE")
+        self.assertEqual(self.requests, [], "выбор не отправляет команды SET")
 
         psw.on_mode_changed(MODE_SERIAL)
         self.assertFalse(psw.confirmed_label.isVisible(),
                          "смена режима сбрасывает подтверждение")
-        psw.on_contacts_changed(5, 6)
+        psw.on_chip_contacts_changed("MD2", 5, 6)
         self.assertEqual(psw.confirmed_label.text(), "Применено: A5 — B6")
         psw.on_connection_changed(False)
         self.assertFalse(psw.confirmed_label.isVisible(),

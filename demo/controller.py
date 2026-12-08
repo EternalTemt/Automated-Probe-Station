@@ -4,6 +4,7 @@ from datetime import datetime
 
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 
+import contact_mapping
 from K2636B import K2636B
 from PS import PS
 from measurement_file import DATA_EXT, build_document, write_measurement
@@ -11,8 +12,6 @@ from measurement_file import DATA_EXT, build_document, write_measurement
 IDLE = "idle"
 MEASUREMENTS = "measurements"
 WAITING = "waiting"
-
-CHIP_RANGES = {"MD2": (1, 15), "OP2": (1, 13)}
 
 MAX_POINTS = 100_000
 
@@ -89,10 +88,23 @@ class Controller(QObject):
             self.startFailed.emit(err)
             return
 
-        if not self.ps.set_contacts(params["contactA"], params["contactB"]):
+        try:
+            contact_a, contact_b = contact_mapping.normalize_pair(
+                params["chipType"], params["contactA"], params["contactB"],
+                legacy_16=True)
+        except contact_mapping.ContactError as e:
+            self.startFailed.emit(str(e))
+            return
+        # Снимок start хранит именно логическую пару чипа (без перестановки).
+        params = dict(params)
+        params["contactA"] = contact_a
+        params["contactB"] = contact_b
+
+        if not self.ps.set_contacts(contact_a, contact_b, params["chipType"]):
             self.startFailed.emit(
                 "Зондовая станция не подтвердила коммутацию контактов "
-                f"A={params['contactA']}, B={params['contactB']}"
+                f"A={contact_mapping.format_contact('A', contact_a)}, "
+                f"B={contact_mapping.format_contact('B', contact_b)}"
             )
             return
 
@@ -242,8 +254,10 @@ class Controller(QObject):
     def _save(self) -> str:
         """Сохранить снимок параметров, время и пары V/I в canonical .json."""
         session_dir = self._params["session_dir"]
-        base = (f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{self._params['sample']}"
-                f"_A{self._params['contactA']:02d}_B{self._params['contactB']:02d}")
+        base = (
+            f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{self._params['sample']}"
+            f"_{contact_mapping.filename_token('A', self._params['contactA'])}"
+            f"_{contact_mapping.filename_token('B', self._params['contactB'])}")
 
         path = os.path.join(session_dir, base + DATA_EXT)
         n = 0
@@ -314,11 +328,10 @@ class Controller(QObject):
             return f"Δt={dt} вне диапазона [{dt_min}; {dt_max}] с"
         if not (1e-9 <= i_max <= i_max_limit):
             return f"i_max={i_max} вне диапазона 1 нА…{i_max_limit} А"
-        if chip not in CHIP_RANGES:
-            return f"Неизвестный тип чипа: {chip}"
-        lo, hi = CHIP_RANGES[chip]
-        if not (lo <= a <= hi and lo <= b <= hi):
-            return f"Контакты вне диапазона {chip} ({lo}..{hi}): A={a}, B={b}"
+        try:
+            contact_mapping.normalize_pair(chip, a, b, legacy_16=True)
+        except contact_mapping.ContactError as e:
+            return str(e)
         if len(Controller._build_sweep(v1, v2, vs)) > MAX_POINTS:
             return "Слишком много точек развёртки — увеличьте Vs"
         return None

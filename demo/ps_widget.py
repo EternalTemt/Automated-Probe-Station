@@ -14,13 +14,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import contact_mapping
 from auto_closing_combo_box import AutoClosingComboBox
 from PS import MODE_SERIAL, MODE_SIMULATION
-
-CHIP_RANGES = {
-    "MD2": (1, 15),
-    "OP2": (1, 13),
-}
 
 
 def _ensure_editor_height(widget: QWidget) -> None:
@@ -108,7 +104,7 @@ class PSWidget(QWidget):
     requestDisconnect = Signal()
     requestPing = Signal()
     requestStatus = Signal()
-    requestApply = Signal(int, int)
+    requestApply = Signal(str, object, object)
     busyChanged = Signal(bool)
 
     def __init__(self, parent=None):
@@ -120,7 +116,8 @@ class PSWidget(QWidget):
         self.mode = MODE_SIMULATION
         self.port = ""
         self._connected = False
-        self._confirmed: tuple[int, int] | None = None
+        self._confirmed: tuple | None = None
+        self._confirmed_chip: str | None = None
         self._confirmed_mode: str | None = None
         self._status_text = ""
         self._shutdown = False
@@ -160,6 +157,7 @@ class PSWidget(QWidget):
         layout.addLayout(contacts_row)
 
         self.hint = QLabel("Выберите тип чипа выше")
+        self.hint.setWordWrap(True)
         self.hint.setStyleSheet("color: gray;")
         layout.addWidget(self.hint)
 
@@ -229,16 +227,23 @@ class PSWidget(QWidget):
 
     def set_chip_type(self, chip_type: str) -> None:
         """Обновить списки доступных контактов по типу чипа."""
-        if chip_type not in CHIP_RANGES:
+        if chip_type not in contact_mapping.CHIP_TYPES:
             self.hint.setText(f"Неизвестный тип чипа: {chip_type}")
             return
 
+        if chip_type != self._chip_type:
+            # Другой чип означает другую трактовку подтверждённой пары.
+            self._reset_confirmed()
         self._chip_type = chip_type
-        lo, hi = CHIP_RANGES[chip_type]
-        for combo in (self.combo_a, self.combo_b):
+        for side, combo in (("A", self.combo_a), ("B", self.combo_b)):
             combo.clear()
-            combo.addItems([str(n) for n in range(lo, hi + 1)])
-        self.hint.setText(f"Диапазон {chip_type}: {lo}..{hi}")
+            combo.addItems([contact_mapping.choice_label(value)
+                            for value in contact_mapping.chip_choices(
+                                chip_type, side)])
+        if chip_type == "OP2":
+            self.hint.setText("OP2: A — AC1 или 1..15; B — BC2 или 1..15")
+        else:
+            self.hint.setText("Диапазон MD2: 1..16")
         self._update_controls()
 
     def set_enabled(self, enabled: bool) -> None:
@@ -380,7 +385,8 @@ class PSWidget(QWidget):
             self._set_error("Контакты A/B не выбраны")
             return
         if self._begin("apply"):
-            self.requestApply.emit(a, b)
+            # Снимок типа чипа: ответ относится именно к этой трактовке пары.
+            self.requestApply.emit(self._chip_type, a, b)
 
     # ---- ответы worker-потока --------------------------------------------------
 
@@ -396,11 +402,26 @@ class PSWidget(QWidget):
             self._reset_confirmed()
         self._refresh_status()
 
-    def on_contacts_changed(self, a: int, b: int) -> None:
-        """Только подтвержденная worker-потоком коммутация обновляет строку."""
-        self._confirmed = (int(a), int(b))
+    def on_chip_contacts_changed(self, chip_type: str, a, b) -> None:
+        """Подтверждённая коммутация: показать ЛОГИЧЕСКУЮ пару этого чипа."""
+        if chip_type != self._chip_type:
+            # Устаревший ответ другого чипа: подписи были бы неверными.
+            return
+        try:
+            a, b = contact_mapping.validate_pair(
+                chip_type, a, b, legacy_16=True)
+        except contact_mapping.ContactError as e:
+            self.on_error(str(e))
+            return
+        self._confirmed = (a, b)
+        self._confirmed_chip = chip_type
         self._confirmed_mode = self.mode
         self._refresh_confirmed()
+
+    def on_contacts_changed(self, a: int, b: int) -> None:
+        """Совместимый физический сигнал: для MD2 он же и логический."""
+        if self._chip_type == "MD2":
+            self.on_chip_contacts_changed("MD2", a, b)
 
     def on_log(self, line: str) -> None:
         self.log.appendPlainText(line)
@@ -431,16 +452,19 @@ class PSWidget(QWidget):
             self.confirmed_label.hide()
             return
         a, b = self._confirmed
+        ta = contact_mapping.format_contact("A", a)
+        tb = contact_mapping.format_contact("B", b)
         if self._confirmed_mode == MODE_SIMULATION:
-            text = (f"Симуляция: A{a} — B{b} "
+            text = (f"Симуляция: {ta} — {tb} "
                     "(не подтверждено оборудованием)")
         else:
-            text = f"Применено: A{a} — B{b}"
+            text = f"Применено: {ta} — {tb}"
         self.confirmed_label.setText(text)
         self.confirmed_label.show()
 
     def _reset_confirmed(self) -> None:
         self._confirmed = None
+        self._confirmed_chip = None
         self._confirmed_mode = None
         self.confirmed_label.clear()
         self.confirmed_label.hide()
@@ -455,16 +479,41 @@ class PSWidget(QWidget):
 
     # ---- контакты --------------------------------------------------------------
 
-    def get_contacts(self) -> tuple[int, int]:
-        """Текущая выбранная пара контактов (a, b)."""
-        return (int(self.combo_a.currentText()), int(self.combo_b.currentText()))
+    def _parse_choice(self, side: str, text: str):
+        """Текст пункта списка -> логический контакт (int или 'AC1'/'BC2')."""
+        if self._chip_type is None:
+            raise ValueError("тип чипа не выбран")
+        if text == contact_mapping.SPECIAL_LABELS[side]:
+            value = text
+        else:
+            try:
+                value = int(text)
+            except (TypeError, ValueError) as e:
+                raise ValueError(f"неверный контакт {side}: {text!r}") from e
+        try:
+            return contact_mapping.normalize_chip_contact(
+                self._chip_type, side, value, legacy_16=False)
+        except contact_mapping.ContactError as e:
+            raise ValueError(str(e)) from e
 
-    def set_contacts(self, a: int, b: int) -> None:
-        """Выставить пару контактов извне (config.json), без отправки команд."""
+    def get_contacts(self):
+        """Текущая выбранная ЛОГИЧЕСКАЯ пара (a, b): int или 'AC1'/'BC2'."""
+        return (self._parse_choice("A", self.combo_a.currentText()),
+                self._parse_choice("B", self.combo_b.currentText()))
+
+    def set_contacts(self, a, b) -> None:
+        """Выставить логическую пару извне (config.json), без команд в порт.
+
+        Принимаются правильные подписи чипа, а также старое обозначение
+        общего контакта OP2 целым ``16`` (A -> AC1, B -> BC2).
+        """
         if self._chip_type is None:
             return
-        lo, hi = CHIP_RANGES[self._chip_type]
-        if lo <= a <= hi:
-            self.combo_a.setCurrentText(str(a))
-        if lo <= b <= hi:
-            self.combo_b.setCurrentText(str(b))
+        for side, combo, value in (("A", self.combo_a, a),
+                                   ("B", self.combo_b, b)):
+            try:
+                logical = contact_mapping.normalize_chip_contact(
+                    self._chip_type, side, value, legacy_16=True)
+            except contact_mapping.ContactError:
+                continue
+            combo.setCurrentText(contact_mapping.choice_label(logical))

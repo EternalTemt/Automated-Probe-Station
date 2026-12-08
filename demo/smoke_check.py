@@ -175,7 +175,7 @@ def step_set_params_full(s: Smoke) -> None:
     cw.dt_spin.setValue(0.08)
     cw.i_max_spin.setValue(0.07)
     check(cw._ps_widget.combo_a.isEnabled(), "ячейки контактов доступны после выбора типа чипа")
-    check(cw._ps_widget.combo_a.count() == 15, "диапазон MD2: 1..15")
+    check(cw._ps_widget.combo_a.count() == 16, "диапазон MD2: 1..16")
     psw = cw._ps_widget
     row_y = {w.geometry().center().y()
              for w in (psw.combo_a, psw.combo_b, psw.apply_button)}

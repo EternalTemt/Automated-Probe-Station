@@ -2,18 +2,18 @@
 
 Два разных домена:
 
-* логический контакт чипа — обычный целый ``1..15/16`` или строка
+* логический контакт чипа — целый ``0..14`` для MD2, ``1..15`` для OP2 или строка
   ``'AC1'``/``'BC2'`` для общего контакта чипа;
 * физический индекс платы — целое ``1..16``.
 
 Перестановка сторон задана ТОЛЬКО здесь, поэтому ручное «Применить» и старт
 измерения используют одно и то же преобразование.
 
-MD2: ``board = (A, B)`` — стороны не меняются, допустимы ``1..16``.
+MD2: стороны переставлены; ``A(n) -> B(n+1)``, ``B(n) -> A(n+1)``, допустимы ``0..14``.
 OP2: стороны переставлены; логический A: ``AC1 -> B1``, ``n -> B(n+1)``;
 логический B: ``n -> An``, ``BC2 -> A16``.
 Примеры OP2: ``(AC1, 3) -> (3, 1)``, ``(3, BC2) -> (16, 4)``,
-``(AC1, BC2) -> (16, 1)``, ``(3, 7) -> (7, 4)``.  ``MD2 (3, 7) -> (3, 7)``.
+``(AC1, BC2) -> (16, 1)``, ``(3, 7) -> (7, 4)``.  ``MD2 (3, 7) -> (8, 4)``.
 """
 
 from __future__ import annotations
@@ -24,7 +24,8 @@ SIDES = ("A", "B")
 BOARD_MIN = 1
 BOARD_MAX = 16
 SPECIAL_BOARD_CONTACT = 16
-ORDINARY_MAX = {"MD2": 16, "OP2": 15}
+ORDINARY_MIN = {"MD2": 0, "OP2": 1}
+ORDINARY_MAX = {"MD2": 14, "OP2": 15}
 SPECIAL_LABELS = {"A": "AC1", "B": "BC2"}
 
 
@@ -51,7 +52,7 @@ def chip_choices(chip_type: str, side: str) -> list:
     values = []
     if chip_type == "OP2" and side == "A":
         values.append(SPECIAL_LABELS[side])
-    values.extend(range(1, ORDINARY_MAX[chip_type] + 1))
+    values.extend(range(ORDINARY_MIN[chip_type], ORDINARY_MAX[chip_type] + 1))
     if chip_type == "OP2" and side == "B":
         values.append(SPECIAL_LABELS[side])
     return values
@@ -65,7 +66,7 @@ def is_special(value) -> bool:
 def _range_text(chip_type: str, side: str) -> str:
     if chip_type == "OP2":
         return f"'{SPECIAL_LABELS[side]}' или целые 1..{ORDINARY_MAX[chip_type]}"
-    return f"целые 1..{ORDINARY_MAX[chip_type]}"
+    return f"целые {ORDINARY_MIN[chip_type]}..{ORDINARY_MAX[chip_type]}"
 
 
 def normalize_chip_contact(chip_type: str, side: str, value,
@@ -85,7 +86,7 @@ def normalize_chip_contact(chip_type: str, side: str, value,
 
     if isinstance(value, int):
         limit = ORDINARY_MAX[chip_type]
-        if BOARD_MIN <= value <= limit:
+        if ORDINARY_MIN[chip_type] <= value <= limit:
             return value
         if chip_type == "OP2" and legacy_16 and value == SPECIAL_BOARD_CONTACT:
             return SPECIAL_LABELS[side]
@@ -123,14 +124,11 @@ def _physical(side: str, value) -> int:
 def chip_side_to_board_side(chip_type: str, side: str) -> str:
     """Физическая сторона платы для логической стороны чипа.
 
-    MD2: сторона сохраняется.  OP2: стороны переставлены.  Это единственное
-    описание перестановки сторон; ``to_board`` и предпросмотр линий берут
-    его отсюда.
+    У MD2 и OP2 стороны переставлены. Преобразование номеров выполняет
+    ``to_board``.
     """
     chip_type = _check_chip(chip_type)
     side = _check_side(side)
-    if chip_type == "MD2":
-        return side
     return "B" if side == "A" else "A"
 
 
@@ -138,12 +136,14 @@ def to_board(chip_type: str, contact_a, contact_b,
              *, legacy_16: bool = True) -> tuple:
     """Перевести логическую пару в физические контакты платы ``(a, b)``.
 
-    Здесь и только здесь выполняется перестановка сторон для OP2.
+    Здесь выполняется преобразование номеров и перестановка сторон.
     """
     a = normalize_chip_contact(chip_type, "A", contact_a, legacy_16=legacy_16)
     b = normalize_chip_contact(chip_type, "B", contact_b, legacy_16=legacy_16)
     physical = {"A": _physical("A", a), "B": _physical("B", b)}
-    if chip_type == "OP2":
+    if chip_type == "MD2":
+        physical = {"A": a + 1, "B": b + 1}
+    else:
         physical["A"] = 1 if a == SPECIAL_LABELS["A"] else a + 1
     return (physical[chip_side_to_board_side(chip_type, "A")],
             physical[chip_side_to_board_side(chip_type, "B")])

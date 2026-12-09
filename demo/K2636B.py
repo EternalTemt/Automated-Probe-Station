@@ -9,8 +9,10 @@ try:
 except ImportError:
     usb = None
 
-# Адрес порта K2636B
+# Адрес конкретного прибора из рабочего примера true_K2636B.
+# Строка сохранена без изменения, включая \x00 в серийном номере.
 instr = "USB0::1510::9782::4627736\x00::0::INSTR"
+VISA_TIMEOUT_MS = 25000
 
 
 class K2636B(QObject):
@@ -39,6 +41,8 @@ class K2636B(QObject):
         self.debug = debug
         self.opened = False
         self.simulated = False
+        self.rm = None
+        self.k = None
 
         self.currentA = 0.0
         self.voltageA = 0.0
@@ -54,17 +58,14 @@ class K2636B(QObject):
         self._sim_dir = {"A": 1, "B": 1}
 
     def open(self) -> None:
-        """Открыть прибор через pyvisa; при неудаче — перейти в симуляцию."""
+        """Открыть заданный Keithley через pyvisa; при неудаче — симуляция."""
         if self.debug:
             print("# K2636B: open")
 
         try:
             self.rm = pyvisa.ResourceManager()
-            resources = [r for r in self.rm.list_resources() if r.startswith("USB")]
-            if not resources:
-                raise RuntimeError("USBTMC-ресурсы Keithley не найдены")
-            self.k = self.rm.open_resource(resources[0])
-            self.k.timeout = 5000
+            self.k = self.rm.open_resource(instr)
+            self.k.timeout = VISA_TIMEOUT_MS
             self._write_real("smua.source.output = smua.OUTPUT_OFF\n")
             self._write_real("smub.source.output = smub.OUTPUT_OFF\n")
             for ch in ("a", "b"):
@@ -79,9 +80,13 @@ class K2636B(QObject):
             self.opened = True
             self.simulated = False
             if self.debug:
-                print(f"# K2636B: открыт {resources[0]}")
+                print(f"# K2636B: открыт {instr!r}")
         except Exception as e:
-            print(f"# K2636B: прибор не найден ({e}); включён режим симуляции")
+            self._close_resources()
+            print(
+                f"# K2636B: ошибка подключения/настройки {instr!r} ({e}); "
+                "включён режим симуляции"
+            )
             self.opened = True
             self.simulated = True
             self.outputA = False
@@ -108,13 +113,23 @@ class K2636B(QObject):
             self._write_real("smub.source.output = smub.OUTPUT_OFF\n")
             self._write_real("smua.source.levelv = 0\n")
             self._write_real("smub.source.levelv = 0\n")
-            self.k.close()
-            self.rm.close()
         except Exception as e:
             print(f"# K2636B err при закрытии: {e}")
         finally:
+            self._close_resources()
             self._reattach_usb_driver()
             self.opened = False
+
+    def _close_resources(self) -> None:
+        """Освободить оба VISA-ресурса, даже если один не удалось закрыть."""
+        for name in ("k", "rm"):
+            resource = getattr(self, name)
+            setattr(self, name, None)
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception as e:
+                    print(f"# K2636B err при закрытии {name}: {e}")
 
     def _reattach_usb_driver(self) -> None:
         """Вернуть kernel-драйвер USBTMC (как в референсе) — только Linux."""

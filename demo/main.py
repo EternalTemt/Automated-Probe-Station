@@ -14,7 +14,7 @@ from controller_widget import ControllerWidget
 from graph_widget import Graph
 from history_widget import History
 from measurement_file import MeasurementError, read_curves
-from PS_widget import PSWidget
+from ps_widget import PSWidget
 from session import DEFAULT_WORKDIR, Session
 
 QC = Qt.ConnectionType.QueuedConnection
@@ -149,14 +149,23 @@ def wire(app, controller, k2636b, ps, window, graph, history,
     ps_widget.requestStatus.connect(ps.status, QC)
     ps_widget.requestApply.connect(ps.apply_contacts, QC)
     ps.modeChanged.connect(ps_widget.on_mode_changed, QC)
+    ps.modeChanged.connect(controller_widget.on_ps_mode_changed, QC)
     ps.connectionChanged.connect(ps_widget.on_connection_changed, QC)
+    ps.connectionChanged.connect(controller_widget.on_ps_connection_changed, QC)
     ps.chipContactsChanged.connect(ps_widget.on_chip_contacts_changed, QC)
     ps.logMessage.connect(ps_widget.on_log, QC)
     ps.statusReceived.connect(ps_widget.on_status, QC)
+    ps.statusReceived.connect(controller_widget.on_ps_status_received, QC)
     ps.error.connect(ps_widget.on_error, QC)
+    # Сначала фиксируем итог проверки крышки, затем PSWidget снимает busy:
+    # иначе при ошибке STATUS кнопка успела бы включиться со старым результатом.
+    ps.operationFinished.connect(controller_widget.on_ps_operation_finished, QC)
     ps.operationFinished.connect(ps_widget.on_operation_finished, QC)
     ps_widget.busyChanged.connect(controller_widget.set_manual_busy)
 
+    # GUI-поток: сначала навсегда выключить виджет и снять lid-pending,
+    # затем в worker-поток уходит асинхронный controller.shutdown.
+    window.shutdownRequested.connect(controller_widget.on_shutdown)
     window.shutdownRequested.connect(controller.shutdown, QC)
     controller.shutdownDone.connect(window.on_shutdown_done, QC)
 

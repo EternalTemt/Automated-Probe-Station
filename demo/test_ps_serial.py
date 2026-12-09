@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import PS as PS_module  # noqa: E402
 from PS import MODE_SERIAL, MODE_SIMULATION, PS  # noqa: E402
-from PS_widget import PSWidget  # noqa: E402
+from ps_widget import PSWidget  # noqa: E402
 from controller_widget import ControllerWidget  # noqa: E402
 from session import Session  # noqa: E402
 import theme  # noqa: E402

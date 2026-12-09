@@ -4,6 +4,7 @@ reference/
 __pycache__/
 *.py[cod]
 .asp_env/
+.asp_env_win/
 
 *_ui.py
 *_rc.py

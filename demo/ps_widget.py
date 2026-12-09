@@ -243,7 +243,7 @@ class PSWidget(QWidget):
         if chip_type == "OP2":
             self.hint.setText("OP2: A — AC1 или 1..15; B — BC2 или 1..15")
         else:
-            self.hint.setText("Диапазон MD2: 1..16")
+            self.hint.setText("Диапазон MD2: 0..14")
         self._update_controls()
 
     def set_enabled(self, enabled: bool) -> None:
@@ -366,6 +366,19 @@ class PSWidget(QWidget):
             return
         if self._begin("ping"):
             self.requestPing.emit()
+
+    def request_lid_status(self) -> bool:
+        """STATUS для проверки концевика через общий busy-замок PSWidget.
+
+        Возвращает False, если запрос не принят (идёт ручная операция или
+        shutdown): тогда ответа не будет и pending у вызывающего снимается.
+        """
+        if self._shutdown:
+            return False
+        if not self._begin("status"):
+            return False
+        self.requestStatus.emit()
+        return True
 
     def _on_status_clicked(self) -> None:
         if self._shutdown:

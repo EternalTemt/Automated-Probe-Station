@@ -188,12 +188,15 @@ def _validate_canonical(document: dict) -> dict:
         raise MeasurementError(f"sample.chip_type: неизвестный тип чипа {chip_type!r}")
     contacts = _require_mapping(sample.get("contacts"), "sample.contacts")
     try:
-        # Исторические schema1 файлы OP2 могли писать общий контакт как 16;
-        # читаем их без миграции и не перезаписываем документ.
-        contact_mapping.normalize_chip_contact(
-            chip_type, "A", contacts.get("A"), legacy_16=True)
-        contact_mapping.normalize_chip_contact(
-            chip_type, "B", contacts.get("B"), legacy_16=True)
+        # Исторические schema1 файлы MD2 использовали номера 1..16,
+        # а OP2 мог писать общий контакт как 16. Не перенумеровываем их.
+        for side in ("A", "B"):
+            contact = contacts.get(side)
+            if (chip_type == "MD2" and isinstance(contact, int)
+                    and not isinstance(contact, bool) and 0 <= contact <= 16):
+                continue
+            contact_mapping.normalize_chip_contact(
+                chip_type, side, contact, legacy_16=True)
     except contact_mapping.ContactError as e:
         raise MeasurementError(f"sample.contacts: {e}") from e
 

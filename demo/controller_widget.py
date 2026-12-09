@@ -1,9 +1,10 @@
-from PySide6.QtCore import QRegularExpression, Signal
+from PySide6.QtCore import QRegularExpression, Qt, Signal
 from PySide6.QtGui import QFont, QFontMetrics, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDoubleSpinBox,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -14,9 +15,48 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from PS import MODE_SERIAL
+
 V1_MIN, V1_MAX = -1.000, -0.001
 V2_MIN, V2_MAX = 0.001, 1.000
 I_MAX_MIN, I_MAX_MAX = 1e-9, 0.1
+
+# Информационная проверка концевика в реальном режиме PS. Ни одно из
+# состояний не является разрешением/запретом измерения: это отдельная
+# кнопка STATUS, а start всегда запускает измерение с первого клика.
+LID_CHECK_TEXT = "Проверка концевика"
+LID_INSTALLED_TEXT = "Верхняя крышка установлена"
+LID_OPEN_TEXT = "Верхняя крышка открыта"
+LID_UNKNOWN_TEXT = "Состояние крышки неизвестно"
+START_TEXT = "start"
+SERIAL_START_TEXT = "START"
+STOP_TEXT = "stop"
+PAUSE_TEXT = "pause"
+RESUME_TEXT = "resume"
+
+
+def parse_door_status(text: str) -> str | None:
+    """Вернуть '0'/'1' только из корректного ответа STATUS, иначе None.
+
+    Принимается ответ вида ``STATUS: An Bm DOOR={0|1}`` (как в прошивке).
+    Токен DOOR обязан быть отдельным и иметь ровно значение 0 или 1:
+    DOOR=10, DOOR=x и произвольный текст с DOOR=1 не считаются ответом.
+    """
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    tokens = stripped.split()
+    if tokens[0] not in ("STATUS", "STATUS:"):
+        return None
+    doors = [token[5:] for token in tokens[1:] if token.startswith("DOOR=")]
+    if len(doors) != 1:
+        return None
+    value = doors[0]
+    if value in ("0", "1"):
+        return value
+    return None
 
 
 def _fit_editor(widget: QWidget) -> None:
@@ -66,6 +106,11 @@ class ControllerWidget(QWidget):
         self._state = "idle"
         self._manual_busy = False
         self._pending_config: dict | None = None
+        self._ps_mode: str | None = None
+        self._lid_pending = False
+        self._lid_generation = 0
+        self._lid_request_generation = 0
+        self._shutdown = False
 
         layout = QVBoxLayout(self)
 
@@ -197,13 +242,33 @@ class ControllerWidget(QWidget):
         self.progress_bar.setValue(0)
         layout.addWidget(self.progress_bar)
 
-        buttons = QHBoxLayout()
+        # Подпись о крышке занимает одну строку над всем рядом кнопок.
+        buttons = QGridLayout()
+        buttons.setHorizontalSpacing(6)
+        buttons.setVerticalSpacing(2)
+        self.lid_label = QLabel("")
+        self.lid_label.setWordWrap(False)
+        self.lid_label.setAlignment(
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+        self.lid_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.lid_label.setAccessibleName("Состояние верхней крышки")
+        lid_font = self.lid_label.font()
+        lid_font.setPointSize(12)
+        self.lid_label.setFont(lid_font)
+        self.lid_label.hide()
         self.start_button = QPushButton("start")
         self.stop_button = QPushButton("stop")
+        for button in (self.start_button, self.stop_button):
+            # Кнопки заполняют свои колонки: подпись центрируется по колонке.
+            button.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                 QSizePolicy.Policy.Fixed)
         self.start_button.clicked.connect(self._on_start_clicked)
         self.stop_button.clicked.connect(self._on_stop_clicked)
-        buttons.addWidget(self.start_button)
-        buttons.addWidget(self.stop_button)
+        buttons.addWidget(self.lid_label, 0, 0, 1, 2)
+        buttons.addWidget(self.start_button, 1, 0)
+        buttons.addWidget(self.stop_button, 1, 1)
+        buttons.setColumnStretch(0, 1)
+        buttons.setColumnStretch(1, 1)
         layout.addLayout(buttons)
         layout.addStretch(1)
 
@@ -297,6 +362,8 @@ class ControllerWidget(QWidget):
 
     def _on_start_clicked(self) -> None:
         """Кнопка «start» по кругу: start -> pause -> resume -> pause ..."""
+        if self._shutdown:
+            return
         self._clear_error()
         if self._state == "idle":
             if self._manual_busy:
@@ -317,9 +384,146 @@ class ControllerWidget(QWidget):
         elif self._state == "paused":
             self.sig_resume.emit()
 
+    # ---- информационная проверка концевика ------------------------------------
+
+    def _begin_lid_check(self) -> None:
+        """Отправить STATUS через общий busy-замок PSWidget.
+
+        pending выставляется синхронно до отправки запроса, поэтому
+        диагностический STATUS (он не выставляет pending) не может
+        перезаписать подпись результата. Если PSWidget отклонил запрос
+        (идёт ручная операция), pending снимается. Пока запрос выполняется,
+        правая кнопка недоступна из-за общего busy, а не из-за DOOR.
+        """
+        self._lid_generation += 1
+        self._lid_request_generation = self._lid_generation
+        self._lid_pending = True
+        self._set_lid_text("")
+        accepted = False
+        if self._ps_widget is not None:
+            accepted = self._ps_widget.request_lid_status()
+        if not accepted:
+            self._lid_pending = False
+            self._show_error(
+                "Дождитесь завершения операции с зондовой станцией."
+            )
+
+    def _finish_lid_check(self, text: str) -> None:
+        """Завершить только актуальный запрос; запоздавший ответ игнорируется.
+
+        Подпись правой кнопки не меняется: после ответа она снова готова
+        к следующей проверке, а start остаётся обычным запуском.
+        """
+        if self._shutdown or not self._lid_pending:
+            return
+        if self._lid_request_generation != self._lid_generation:
+            self._lid_pending = False
+            return
+        self._lid_pending = False
+        self._set_lid_text(text)
+
+    def _invalidate_lid_check(self) -> None:
+        """Сбросить старый результат/pending, не трогая busy транспорта."""
+        self._lid_generation += 1
+        self._lid_pending = False
+        self._set_lid_text("")
+
+    def on_shutdown(self) -> None:
+        """Завершение: поздние ответы PS не должны менять подписи/кнопки."""
+        if self._shutdown:
+            return
+        self._shutdown = True
+        self._invalidate_lid_check()
+        self.setEnabled(False)
+
+    def _reset_lid_check(self) -> None:
+        """Новый запуск/остановка: старый результат крышки больше не актуален."""
+        self._invalidate_lid_check()
+
+    def _set_lid_text(self, text: str) -> None:
+        self.lid_label.setText(text)
+        self.lid_label.setVisible(bool(text))
+
+    def _set_caption(self, button: QPushButton, text: str) -> None:
+        """Сменить подпись кнопки и её минимальную ширину без обрезания."""
+        button.setText(text)
+        width = QFontMetrics(button.font()).horizontalAdvance(text)
+        # QSS-паддинг добавляет QPushButton.minimumSizeHint(); запас нужен,
+        # чтобы подпись «Проверка концевика» не обрезалась, но и не
+        # растягивала панель 300 px сверх доступного места.
+        needed = max(width + 20, button.minimumSizeHint().width())
+        button.setMinimumWidth(needed)
+
+    def _left_caption(self) -> str:
+        if self._state == "started":
+            return PAUSE_TEXT
+        if self._state == "paused":
+            return RESUME_TEXT
+        if self._ps_mode == MODE_SERIAL:
+            return SERIAL_START_TEXT
+        return START_TEXT
+
+    def _right_caption(self) -> str:
+        if self._state != "idle":
+            return STOP_TEXT
+        if self._ps_mode == MODE_SERIAL:
+            return LID_CHECK_TEXT
+        return STOP_TEXT
+
+    def on_ps_mode_changed(self, mode: str) -> None:
+        """Режим PS из worker-потока: старый результат крышки недействителен."""
+        if self._shutdown:
+            return
+        self._ps_mode = mode
+        self._invalidate_lid_check()
+        self._update_buttons()
+
+    def on_ps_connection_changed(self, connected: bool) -> None:
+        """Reconnect/disconnect, включая повтор same value: итог неактуален."""
+        if self._shutdown:
+            return
+        self._invalidate_lid_check()
+        self._update_buttons()
+
+    def on_ps_status_received(self, text: str) -> None:
+        """Ответ STATUS для проверки крышки; диагностический STATUS не трогает.
+
+        По требованию пользователя DOOR=1 означает установленную крышку,
+        DOOR=0 — открытую. Неверный/пустой DOOR — «состояние неизвестно».
+        """
+        if self._shutdown or not self._lid_pending:
+            return
+        if self._lid_request_generation != self._lid_generation:
+            self._lid_pending = False
+            return
+        door = parse_door_status(text)
+        if door == "1":
+            self._finish_lid_check(LID_INSTALLED_TEXT)
+        elif door == "0":
+            self._finish_lid_check(LID_OPEN_TEXT)
+        else:
+            self._finish_lid_check(LID_UNKNOWN_TEXT)
+
+    def on_ps_operation_finished(self, operation: str, ok: bool) -> None:
+        """Завершение STATUS: при ошибке/без ответа — «состояние неизвестно».
+
+        Если statusReceived уже обработал ответ, pending снят и повторной
+        обработки нет. Диагностический STATUS (pending не выставлен) не
+        перезаписывает подпись крышки.
+        """
+        if self._shutdown or not self._lid_pending or operation != "status":
+            return
+        self._finish_lid_check(LID_UNKNOWN_TEXT)
+
     def _on_stop_clicked(self) -> None:
-        """Кнопка «stop»: остановить измерение."""
-        self.sig_stop.emit()
+        """Idle в SERIAL — информационная проверка; иначе — реальный stop."""
+        if self._shutdown:
+            return
+        if self._state != "idle":
+            self.sig_stop.emit()
+            return
+        if self._ps_mode == MODE_SERIAL and self._ps_widget is not None:
+            self._begin_lid_check()
 
     def _on_chip_clicked(self, button) -> None:
         # Не полагаемся на текст кнопки: сигнал по идентичности.
@@ -341,25 +545,24 @@ class ControllerWidget(QWidget):
     def on_started(self) -> None:
         """Измерение запущено: заблокировать поля."""
         self._state = "started"
-        self.start_button.setText("pause")
         self._set_inputs_enabled(False)
         self._update_buttons()
 
     def on_paused(self) -> None:
         self._state = "paused"
-        self.start_button.setText("resume")
         self._update_buttons()
 
     def on_resumed(self) -> None:
         self._state = "started"
-        self.start_button.setText("pause")
         self._update_buttons()
 
     def on_stopped(self) -> None:
-        """Измерение остановлено: разблокировать поля, вернуть кнопку в «start»."""
+        """Измерение остановлено: разблокировать поля и сбросить проверку крышки."""
+        if self._shutdown:
+            return
         self._state = "idle"
-        self.start_button.setText("start")
         self._set_inputs_enabled(True)
+        self._reset_lid_check()
         self._update_buttons()
         if self._pending_config is not None:
             cfg, self._pending_config = self._pending_config, None
@@ -367,9 +570,11 @@ class ControllerWidget(QWidget):
 
     def on_start_failed(self, reason: str) -> None:
         """Старт отклонён (контроллер): показать причину, остаться в idle."""
+        if self._shutdown:
+            return
         self._state = "idle"
-        self.start_button.setText("start")
         self._set_inputs_enabled(True)
+        self._reset_lid_check()
         self._update_buttons()
         self._show_error(reason)
 
@@ -379,12 +584,29 @@ class ControllerWidget(QWidget):
         self._update_buttons()
 
     def _update_buttons(self) -> None:
-        """start неактивен без имени образца и во время ручной операции PS."""
+        """Подписи и доступность: start — запуск, правая — проверка/stop.
+
+        Проверка концевика доступна в idle SERIAL даже без образца и типа
+        чипа, но закрывается общим busy-замком PS. Stop во время измерения
+        и паузы доступен независимо от busy-флага PS.
+        """
+        if self._shutdown:
+            self.start_button.setEnabled(False)
+            self.stop_button.setEnabled(False)
+            return
+        self._set_caption(self.start_button, self._left_caption())
+        self._set_caption(self.stop_button, self._right_caption())
         start_ready = self._state != "idle" or (
             bool(self.sample_edit.text()) and not self._manual_busy
         )
         self.start_button.setEnabled(start_ready)
-        self.stop_button.setEnabled(self._state != "idle")
+        if self._state != "idle":
+            stop_ready = True
+        elif self._ps_mode == MODE_SERIAL:
+            stop_ready = not self._manual_busy
+        else:
+            stop_ready = False
+        self.stop_button.setEnabled(stop_ready)
 
     def _set_inputs_enabled(self, enabled: bool) -> None:
         """Блокировка/разблокировка всех полей ввода."""

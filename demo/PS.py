@@ -39,9 +39,9 @@ class PS(QObject):
         self._contacts: tuple[int, int] | None = None
         self._serial = None
 
-    def _log(self, message: str) -> None:
-        """Показать строку журнала в GUI (через queued-сигнал)."""
-        if self.debug:
+    def _log(self, message: str, *, terminal: bool = True) -> None:
+        """Отправить строку в журнал GUI и при необходимости в терминал."""
+        if self.debug and terminal:
             print(f"# PS: {message}")
         self.logMessage.emit(message)
 
@@ -144,12 +144,12 @@ class PS(QObject):
         self.connectionChanged.emit(False)
         self.operationFinished.emit("disconnect", True)
 
-    def _transact(self, command: str) -> str:
+    def _transact(self, command: str, *, terminal: bool = True) -> str:
         """Одна ASCII-команда + '\\n' одним write и необязательный ответ."""
         if self._serial is None:
             raise serial.SerialException("serial-порт не открыт")
         payload = (command + "\n").encode("ascii")
-        self._log(f"TX: {command}")
+        self._log(f"TX: {command}", terminal=terminal)
         written = self._serial.write(payload)
         if written != len(payload):
             raise serial.SerialTimeoutException(
@@ -160,7 +160,7 @@ class PS(QObject):
         if not raw:
             raise TimeoutError(f"нет ответа за {TIMEOUT_S:g} с")
         text = raw.decode("ascii", errors="replace").rstrip("\r\n")
-        self._log(f"RX: {text}")
+        self._log(f"RX: {text}", terminal=terminal)
         return text
 
     def set_contacts(self, a, b, chip_type: str = "MD2") -> bool:
@@ -197,7 +197,8 @@ class PS(QObject):
                 f"PS: SIMULATION, {chip_type} "
                 f"A={contact_mapping.format_contact('A', logical_a)} "
                 f"B={contact_mapping.format_contact('B', logical_b)} -> "
-                f"board A={board_a} B={board_b}")
+                f"board A={board_a} B={board_b}",
+                terminal=False)
             self.contactsChanged.emit(board_a, board_b)
             self.chipContactsChanged.emit(chip_type, logical_a, logical_b)
             return True
@@ -212,7 +213,7 @@ class PS(QObject):
         command = f"SET {board_a} {board_b}"
         expected = f"OK: SET A{board_a} B{board_b}"
         try:
-            response = self._transact(command)
+            response = self._transact(command, terminal=False)
         except Exception as e:  # noqa: BLE001 — сбой порта не должен вешать busy
             self._error(f"PS: ошибка команды {command}: {e}")
             return False
@@ -228,7 +229,8 @@ class PS(QObject):
             f"PS: коммутация подтверждена {chip_type} "
             f"A={contact_mapping.format_contact('A', logical_a)} "
             f"B={contact_mapping.format_contact('B', logical_b)} "
-            f"(board A={board_a} B={board_b})")
+            f"(board A={board_a} B={board_b})",
+            terminal=False)
         self.contactsChanged.emit(board_a, board_b)
         self.chipContactsChanged.emit(chip_type, logical_a, logical_b)
         return True

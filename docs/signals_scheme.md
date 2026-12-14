@@ -67,10 +67,12 @@ QObject-координатор не нужен.
 
 | Сигнал | Слот | Аргументы / смысл |
 |---|---|---|
-| `ControllerWidget.sig_start` | `Controller.start` | `dict`: sample, V1, V2, Vs, dt, chipType, i_max, scale, contactA, contactB, session_dir (папка образца, создаётся при start), limits |
+| `ControllerWidget.sig_start` | `Controller.start` | `dict`: sample, V1, V2, Vs, dt, chipType, i_max, scale, contactA, contactB, session_dir (активная папка: внешняя переиспользуется, новый образец получает `<workdir>/<sample>`), limits (только глобальные) |
 | `ControllerWidget.sig_pause` | `Controller.pause` | пауза (output=0) |
 | `ControllerWidget.sig_resume` | `Controller.resume` | продолжение (output=1, возврат V, выдержка delay) |
-| `ControllerWidget.sig_stop` | `Controller.stop` | останов + сохранение (кнопка stop) |
+| `ControllerWidget.sig_stop` | `Controller.stop` | останов + сохранение (кнопка stop; для серии — останов всей серии) |
+| `ControllerWidget.sig_start_series` | `Controller.start_series` | `dict` как у `sig_start`, плюс `pairs: [(A, B), ...]`; один запуск всей серии |
+| `ControllerWidget.sig_series_pending` | `Controller.set_series_pending` | `list[(A, B)]` — перед Resume передать итоговую очередь ожидающих пар |
 | `ActualIV.channelChanged` | `Controller.set_channel` | `str` "A"/"B" — канал развёртки (в idle) |
 | `MainWindow.shutdownRequested` | `Controller.shutdown` | завершение программы (см. порядок выше) |
 | (внутренний) `Controller.sig_next_point` | `Controller.next_point` | самоперепланировка цикла (QueuedConnection) |
@@ -78,6 +80,21 @@ QObject-координатор не нужен.
 Доступность кнопок (ControllerWidget): в idle `start` неактивен, пока поле
 «Образец» пустое; `stop` неактивен в idle и активен в measurements и
 waiting (досрочное завершение, в т.ч. с паузы).
+
+### Серия пар (`SeriesDialog`, немодальное окно)
+
+- Очередь набирается из логических контактов `contact_mapping.chip_choices`
+  (плитки A, затем B; «Выбрать все» — все A×B, включая равные номера).
+- Каждая пара проходит обычную одиночную развёртку и сохраняется отдельным
+  canonical v2 JSON. Перед SET контроллер подтверждает output=0; после ACK SET
+  ждёт 125 мс (PreciseTimer) и только затем включает output.
+- `pause` разрешает править только pending-часть; текущая и выполненные
+  неизменяемы. Правка уходит в очередь раньше `resume`, поэтому применяется до
+  продолжения текущей пары.
+- `stop`, `i_max`, ошибки связи/ACK/output/сохранения останавливают всю серию;
+  уже сохранённые файлы остаются, незапущенная пара файла не создаёт.
+- Между парами GUI не разблокируется: `pairSaved` только пополняет историю и
+  очищает живую кривую; разблокировка — по `stopDone` в конце серии.
 
 ## Контроллер → GUI (статус и данные, QueuedConnection)
 
@@ -92,6 +109,9 @@ waiting (досрочное завершение, в т.ч. с паузы).
 | `Controller.progressUpdated(int)` | `ControllerWidget.progress_bar.setValue` | процент выполнения развёртки (измерено точек / всего в плане — при постоянном темпе Δt это доля затраченного времени); 0 на старте и при stop, 100 при естественном конце |
 | `Controller.finished` | (подписка опциональна, слушает smoke_check) | естественный конец развёртки (после `stopDone`) |
 | `Controller.shutdownDone` | `MainWindow.on_shutdown_done` | приборы закрыты — можно гасить поток и окно |
+| `Controller.seriesUpdated(dict)` | `ControllerWidget.on_series_updated` → `SeriesDialog.set_snapshot` | active/paused/current/completed/pending; текущая и выполненные пары неизменяемы |
+| `Controller.pairSaved(str)` | `History.on_measurement_saved`, `Graph.clear` | пара серии сохранена отдельным v2 JSON; история пополняется, живая кривая чистится, GUI не разблокируется |
+| `Controller.seriesError(str)` | `ControllerWidget.on_series_error` | отклонённая правка pending-очереди (не меняет состояние серии) |
 
 ## Межвиджетные связи (GUI-поток, AutoConnection)
 
@@ -101,16 +121,18 @@ waiting (досрочное завершение, в т.ч. с паузы).
 | `ControllerWidget.scaleChanged(bool)` | `Graph.set_log_scale` | True = логарифмическая шкала и отображение \|I\| для живой и исторических кривых; исходные I со знаком сохраняются |
 | `MainWindow.themeChanged(str)` | apply_theme (замыкание в `wire()`) | применить тему: `app.setStyleSheet(theme.qss(name))` + `graph.apply_theme(theme.graph_colors(name))` |
 | `History.curveToggled(str, bool, QColor)` | on_curve_toggled (замыкание в `wire()`) | прочитать новый `data` или старые `u/i`, построить/снять кривую; битый файл → `History.mark_error(path)` |
-| `ControllerWidget.sampleStarted(str)` | замыкание `History.activate_dir`, `History.set_locked(True)` | создать папку образца, поднять и выделить жирным, запретить смену во время измерения |
-| `History.sampleActivated(str)` | `ControllerWidget.sample_edit.setText` | «Сделать активной»: имя образца берётся из папки, конфиг не загружается |
-| `Session.configChanged(dict)` | `ControllerWidget.apply_config_safe` | config.json изменён на диске: применить в idle, во время измерения — отложить до stop |
+| `ControllerWidget.sampleStarted(str)` | замыкание `History.activate_dir(session.active_directory)`, `History.set_locked(True)` | подготовить папку, поднять и выделить жирным, запретить смену во время измерения |
+| `History.sampleActivated(str)` | `Session.activate_directory(dir_path)` | «Сделать активной»: передаётся полный путь; values = global + local, limits глобальные; физических SET нет |
+| `Session.directoryActivated(str)` | `ControllerWidget.on_directory_activated` | в поле образца подставляется basename активированной папки |
+| `Session.configChanged(dict)` | `ControllerWidget.apply_config_safe` | активный конфиг изменён на диске: применить в idle, во время измерения/паузы — отложить до stop |
+| `Session.configError(str)` | `ControllerWidget.on_config_error` | конфиг битый/неизвестный/вне диапазона: показать ошибку и запретить запуск, прежние значения не подменять |
 | `ActualIV.channelChanged(str)` | см. также таблицу GUI → контроллер | виджет сам переключает отображаемый канал |
 
 Прямые вызовы внутри GUI-потока: `ControllerWidget._collect_params()` →
-`PSWidget.get_contacts()` и `Session.sample_dir(sample)`; `apply_config()` →
+`PSWidget.get_contacts()` и `Session.prepare_measurement(sample)`; `apply_config()` →
 `PSWidget.set_contacts(a, b)`. При старте `build_application()` вызывает
 `ControllerWidget._init_from_config()` для применения config.json. Смена
-имени образца не переключает и не загружает local_config.
+имени образца не переключает конфиг; активация существующей папки его загружает.
 
 ## Контроллер → драйверы (worker-поток, прямые вызовы)
 
@@ -144,8 +166,10 @@ waiting (досрочное завершение, в т.ч. с паузы).
 
 - Рабочая папка пользовательского запуска — всегда `demo/data/`
   (`DEFAULT_WORKDIR`, в `.gitignore`); CLI и GUI-переключатели отключены.
-- Папка `demo/data/<sample>/` создаётся и активируется при start. В ней —
-  `local_config.json` (создаётся, но автоматически не загружается) и `.vac`.
+- Папка `demo/data/<sample>/` создаётся и активируется при start нового
+  образца. В ней — `local_config.json` (копия глобального конфига при первом
+  старте; values накладываются на глобальные, limits только глобальные) и `.vac`.
+  Активной может быть внешняя папка: измерение сохраняется по её полному пути.
 - Имя результата: `YYYY-MM-DD_HH-MM-SS_<образец>_A<NN>_B<NN>.vac`, при
   коллизии — `_1`, `_2`, …
 - Содержимое: `params`, относительные монотонные `started_at`/`saved_at`
@@ -154,14 +178,16 @@ waiting (досрочное завершение, в т.ч. с паузы).
   Загрузка также поддерживает старые массивы `u`/`i`.
 - Сохранение выполняется при естественном конце, stop, i_max, ошибке
   драйвера и потере соединения, включая пустой `data` после успешного start.
+- Серия сохраняет каждую пару отдельным canonical v2 JSON с её логическими
+  контактами; незапущенная (ещё не измерявшаяся) пара файла не создаёт.
 - CSV и PNG не создаются.
 
 ## Проверка
 
 `demo/smoke_check.py` — headless-прогон во временной папке (`tempfile`,
 `demo/data/` не засоряется). Покрывает полный цикл start/pause/resume/stop,
-фиксированный workdir, config.json, активную папку и её блокировку,
-отключение автозагрузки local_config, новый формат пар V/I и времени,
+фиксированный workdir, config.json, активную папку (полный путь) и её
+блокировку, загрузку local_config при активации, новый формат пар V/I и времени,
 прозрачные иконки, контекстные меню, ручной и естественный конец, i_max,
 сохранение при потере соединения и ошибке до первой точки, повторный start
 и shutdown. Запуск:

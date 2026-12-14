@@ -1,12 +1,13 @@
 """Единый формат измерений Automated Probe Station.
 
-Authority for the canonical schema v1 ``*.json`` measurement files and the
-compatibility reader for legacy ``*.vac`` files.
+Authority for the canonical schema v2 ``*.json`` measurement files, the
+compatibility reader for historical schema v1 ``*.json`` and legacy ``*.vac``
+files.
 
-Canonical schema v1 (all numbers are real JSON numbers, not strings)::
+Canonical schema v2 (all numbers are real JSON numbers, not strings)::
 
     {
-      "schema_version": 1,
+      "schema_version": 2,
       "sample": {"name": "...", "chip_type": "...", "contacts": {"A": 1, "B": 2}},
       "settings": {
         "channel": "A",
@@ -22,12 +23,14 @@ Canonical schema v1 (all numbers are real JSON numbers, not strings)::
       },
       "results": {
         "point_count": 2,
-        "points": [
-          {"voltage_V": 0.0, "current_A": 1.2e-9},
-          {"voltage_V": 0.1, "current_A": 2.4e-9}
-        ]
+        "voltage_V": [0.0, 0.1],
+        "current_A": [1.2e-9, 2.4e-9]
       }
     }
+
+``results.voltage_V[k]`` and ``results.current_A[k]`` belong to the same
+physical point because they share the index ``k``; they are still two separate
+JSON arrays, and one element is not the same JSON object/line as the other.
 
 ``sample.contacts`` values are integers for ordinary contacts; OP2 may also use
 the named strings ``AC1``/``BC2`` for its common contact (schema is unchanged).
@@ -37,9 +40,12 @@ application launch (monotonic clock, never wall-clock dates).  Values are kept
 as Python ``float`` so binary64 precision of the measured ``_u``/``_i`` samples
 is preserved; non-finite values are rejected instead of silently dropped.
 
-Legacy readers accept the previous ``.vac`` JSON variants:
+New files are always written as schema v2.  The reader also accepts historical
+schema v1 files whose ``results.points`` is a list of ``{"voltage_V": ...,
+"current_A": ...}`` objects, plus the previous ``.vac`` JSON variants:
 ``{"params": ..., "columns": ["V", "I"], "data": [[...], ...]}`` and
-``{"params": ..., "u": [...], "i": [...]}``.  Nothing is auto-converted.
+``{"params": ..., "u": [...], "i": [...]}``.  Nothing is auto-converted and
+old files are never rewritten.
 """
 
 import errno
@@ -55,7 +61,8 @@ import contact_mapping
 DATA_EXT = ".json"
 LEGACY_DATA_EXT = ".vac"
 MEASUREMENT_EXTENSIONS = (DATA_EXT, LEGACY_DATA_EXT)
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+SCHEMA_VERSION_1 = 1
 
 CONFIG_FILENAMES = frozenset({"config.json", "local_config.json"})
 
@@ -168,19 +175,8 @@ def _has_measurement_shaped_canonical(data: dict) -> bool:
     return all(key in data for key in ("sample", "settings", "results"))
 
 
-def _validate_canonical(document: dict) -> dict:
-    """Проверить canonical schema v1; вернуть документ без изменений."""
-    if not isinstance(document, dict):
-        raise MeasurementError("canonical: ожидался JSON-объект")
-
-    if "schema_version" not in document:
-        raise MeasurementError("canonical: отсутствует schema_version")
-    version = document["schema_version"]
-    if isinstance(version, bool) or not isinstance(version, int):
-        raise MeasurementError(f"schema_version: ожидалось целое, получено {version!r}")
-    if version != SCHEMA_VERSION:
-        raise MeasurementError(f"неизвестная версия schema_version: {version!r}")
-
+def _validate_metadata(document: dict) -> dict:
+    """Проверить общие разделы canonical v1/v2; вернуть results."""
     sample = _require_mapping(document.get("sample"), "sample")
     name = _require_str(sample.get("name"), "sample.name")
     chip_type = _require_str(sample.get("chip_type"), "sample.chip_type")
@@ -230,7 +226,12 @@ def _validate_canonical(document: dict) -> dict:
         raise MeasurementError(
             "timing.saved_since_app_launch_s: раньше started_since_app_launch_s")
 
-    results = _require_mapping(document.get("results"), "results")
+    return _require_mapping(document.get("results"), "results")
+
+
+def _validate_schema1(document: dict) -> dict:
+    """Историческая canonical schema v1: results.points из объектов V/I."""
+    results = _validate_metadata(document)
     point_count = _require_int(results.get("point_count"), "results.point_count")
     if point_count < 0:
         raise MeasurementError("results.point_count: должно быть >= 0")
@@ -244,17 +245,61 @@ def _validate_canonical(document: dict) -> dict:
         point = _require_mapping(point, f"results.points[{index}]")
         _require_number(point.get("voltage_V"), f"results.points[{index}].voltage_V")
         _require_number(point.get("current_A"), f"results.points[{index}].current_A")
-
     return document
+
+
+def _validate_schema2(document: dict) -> dict:
+    """Canonical schema v2: results с параллельными массивами voltage_V/current_A."""
+    results = _validate_metadata(document)
+    point_count = _require_int(results.get("point_count"), "results.point_count")
+    if point_count < 0:
+        raise MeasurementError("results.point_count: должно быть >= 0")
+    voltages = results.get("voltage_V")
+    currents = results.get("current_A")
+    if not isinstance(voltages, list):
+        raise MeasurementError("results.voltage_V: ожидался список")
+    if not isinstance(currents, list):
+        raise MeasurementError("results.current_A: ожидался список")
+    if len(voltages) != point_count:
+        raise MeasurementError(
+            f"results.point_count={point_count} не совпадает с длиной "
+            f"voltage_V={len(voltages)}")
+    if len(currents) != point_count:
+        raise MeasurementError(
+            f"results.point_count={point_count} не совпадает с длиной "
+            f"current_A={len(currents)}")
+    for index, value in enumerate(voltages):
+        _require_number(value, f"results.voltage_V[{index}]")
+    for index, value in enumerate(currents):
+        _require_number(value, f"results.current_A[{index}]")
+    return document
+
+
+def _validate_canonical(document: dict) -> dict:
+    """Диспетчер canonical: v1 (историческая) или v2 (новые записи)."""
+    if not isinstance(document, dict):
+        raise MeasurementError("canonical: ожидался JSON-объект")
+
+    if "schema_version" not in document:
+        raise MeasurementError("canonical: отсутствует schema_version")
+    version = document["schema_version"]
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise MeasurementError(f"schema_version: ожидалось целое, получено {version!r}")
+    if version == SCHEMA_VERSION_1:
+        return _validate_schema1(document)
+    if version == SCHEMA_VERSION:
+        return _validate_schema2(document)
+    raise MeasurementError(f"неизвестная версия schema_version: {version!r}")
 
 
 def build_document(*, sample: str, chip_type: str, contacts: dict,
                    settings: dict, timing: dict,
                    voltages, currents) -> dict:
-    """Собрать и провалидировать canonical schema v1 из снимка измерения.
+    """Собрать и провалидировать canonical schema v2 из снимка измерения.
 
     ``voltages``/``currents`` должны быть равной длины; значения сохраняются
-    как ``float`` без округления.  Документ возвращается готовым к записи.
+    как ``float`` без округления в двух параллельных массивах.  Документ
+    возвращается готовым к записи.
     """
     voltages = list(voltages)
     currents = list(currents)
@@ -262,11 +307,14 @@ def build_document(*, sample: str, chip_type: str, contacts: dict,
         raise MeasurementError(
             f"длины U/I не совпадают: U={len(voltages)}, I={len(currents)}")
 
-    points = []
-    for index, (voltage, current) in enumerate(zip(voltages, currents)):
-        v = _require_number(voltage, f"U[{index}]")
-        i = _require_number(current, f"I[{index}]")
-        points.append({"voltage_V": v, "current_A": i})
+    u_values = [
+        _require_number(voltage, f"U[{index}]")
+        for index, voltage in enumerate(voltages)
+    ]
+    i_values = [
+        _require_number(current, f"I[{index}]")
+        for index, current in enumerate(currents)
+    ]
 
     contacts = _require_mapping(contacts, "contacts")
     settings = _require_mapping(settings, "settings")
@@ -311,29 +359,36 @@ def build_document(*, sample: str, chip_type: str, contacts: dict,
                 "timing.saved_since_app_launch_s"),
         },
         "results": {
-            "point_count": len(points),
-            "points": points,
+            "point_count": len(u_values),
+            "voltage_V": u_values,
+            "current_A": i_values,
         },
     }
     return _validate_canonical(document)
 
 
 def validate_document(document: dict) -> dict:
-    """Публичная проверка canonical schema v1."""
+    """Публичная проверка canonical schema v1 (историческая) или v2."""
     return _validate_canonical(document)
 
 
 def write_measurement(path: str, document: dict) -> None:
     """Атомарно записать canonical документ в ``path`` (UTF-8, indent=2).
 
-    Временный файл создаётся и заполняется в той же папке, затем публикуется
-    через ``os.link`` (no-clobber): если целевой файл уже существует, запись
-    падает с ``FileExistsError`` и не перезаписывает его.  Такая публикация
-    требует поддержки жёстких ссылок (POSIX, NTFS); на файловой системе без
-    неё поднимается явная ``OSError``, безопасный fallback не используется.
-    При ошибке удаляется только собственный временный файл.
+    Новые файлы пишутся только как schema v2; историческая schema v1
+    принимается лишь читателем.  Временный файл создаётся и заполняется в той
+    же папке, затем публикуется через ``os.link`` (no-clobber): если целевой
+    файл уже существует, запись падает с ``FileExistsError`` и не
+    перезаписывает его.  Такая публикация требует поддержки жёстких ссылок
+    (POSIX, NTFS); на файловой системе без неё поднимается явная ``OSError``,
+    безопасный fallback не используется.  При ошибке удаляется только
+    собственный временный файл.
     """
     _validate_canonical(document)
+    if document["schema_version"] != SCHEMA_VERSION:
+        raise MeasurementError(
+            f"write_measurement: новые файлы только schema_version={SCHEMA_VERSION}, "
+            f"получено {document['schema_version']!r}")
     directory = os.path.dirname(os.path.abspath(path))
     if os.path.exists(path):
         raise FileExistsError(f"файл уже существует: {path}")
@@ -426,11 +481,18 @@ def read_measurement(path: str) -> Measurement:
 
     if "schema_version" in data or "results" in data:
         document = _validate_canonical(data)
-        points = document["results"]["points"]
-        voltages = tuple(float(p["voltage_V"]) for p in points)
-        currents = tuple(float(p["current_A"]) for p in points)
+        results = document["results"]
+        if document["schema_version"] == SCHEMA_VERSION_1:
+            points = results["points"]
+            voltages = tuple(float(p["voltage_V"]) for p in points)
+            currents = tuple(float(p["current_A"]) for p in points)
+            file_format = "schema1"
+        else:
+            voltages = tuple(float(v) for v in results["voltage_V"])
+            currents = tuple(float(i) for i in results["current_A"])
+            file_format = "schema2"
         return Measurement(
-            format="schema1",
+            format=file_format,
             voltages=voltages,
             currents=currents,
             document=document,

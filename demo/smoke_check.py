@@ -10,6 +10,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import contact_mapping  # noqa: E402
 from main import build_application, resolve_workdir  # noqa: E402
 from controller_widget import ControllerWidget  # noqa: E402
 from graph_widget import Graph  # noqa: E402
@@ -175,7 +176,9 @@ def step_set_params_full(s: Smoke) -> None:
     cw.dt_spin.setValue(0.08)
     cw.i_max_spin.setValue(0.07)
     check(cw._ps_widget.combo_a.isEnabled(), "ячейки контактов доступны после выбора типа чипа")
-    check(cw._ps_widget.combo_a.count() == 16, "диапазон MD2: 1..16")
+    check(cw._ps_widget.combo_a.count()
+          == len(contact_mapping.chip_choices("MD2", "A")),
+          "диапазон контактов MD2 соответствует contact_mapping")
     psw = cw._ps_widget
     row_y = {w.geometry().center().y()
              for w in (psw.combo_a, psw.combo_b, psw.apply_button)}
@@ -323,7 +326,7 @@ def step_after_stop(s: Smoke) -> None:
     check(not s.window.findChild(History)._locked,
           "смена активной папки разблокирована после stop")
     check(s.cw.v1_spin.value() == -1.0,
-          "local_config не применяется при смене образца и после stop")
+          "local_config не перезагружается при stop (поля — снимок start)")
 
     sample_dir = os.path.join(s.workdir, "TEST1")
     files = measurement_json_files(sample_dir)
@@ -337,7 +340,7 @@ def step_after_stop(s: Smoke) -> None:
 
     with open(s._data_path, encoding="utf-8") as f:
         d = json.load(f)
-    check(d["schema_version"] == 1, "canonical .json: schema_version=1")
+    check(d["schema_version"] == 2, "canonical .json: schema_version=2")
     check(set(d) == {"schema_version", "sample", "settings", "timing", "results"},
           "canonical .json: точный набор разделов верхнего уровня")
     sample = d["sample"]
@@ -366,21 +369,25 @@ def step_after_stop(s: Smoke) -> None:
           <= timing["saved_since_app_launch_s"],
           "canonical .json: время start/save — секунды от запуска программы")
     results = d["results"]
-    check(set(results) == {"point_count", "points"},
-          "canonical .json: точный набор results")
+    check(set(results) == {"point_count", "voltage_V", "current_A"},
+          "canonical .json: точный набор results (два массива v2)")
     check(isinstance(results["point_count"], int)
           and not isinstance(results["point_count"], bool),
           "canonical .json: point_count — целое JSON-число")
-    check(results["point_count"] == len(results["points"]) > 0,
-          "canonical .json: point_count совпадает с числом точек")
-    check(all(set(p) == {"voltage_V", "current_A"} for p in results["points"]),
-          "canonical .json: у каждой точки только voltage_V/current_A")
-    check(all(isinstance(p["voltage_V"], (int, float))
-              and not isinstance(p["voltage_V"], bool)
-              and isinstance(p["current_A"], (int, float))
-              and not isinstance(p["current_A"], bool)
-              for p in results["points"]),
-          "canonical .json: U/I — реальные JSON-числа, не строки")
+    voltages = results["voltage_V"]
+    currents = results["current_A"]
+    check(isinstance(voltages, list) and isinstance(currents, list),
+          "canonical .json: voltage_V/current_A — массивы")
+    check(results["point_count"] == len(voltages) == len(currents) > 0,
+          "canonical .json: point_count совпадает с длиной обоих массивов")
+    check(all(isinstance(value, (int, float))
+              and not isinstance(value, bool)
+              for value in voltages),
+          "canonical .json: voltage_V — реальные JSON-числа, не строки")
+    check(all(isinstance(value, (int, float))
+              and not isinstance(value, bool)
+              for value in currents),
+          "canonical .json: current_A — реальные JSON-числа, не строки")
 
     check(s.graph.points_count() == 0, "после stop живая кривая очищена")
 
@@ -469,8 +476,10 @@ def step_exercise_history(s: Smoke) -> None:
           "«Сделать активной»: жирным выделена только выбранная папка")
     check(s.cw.sample_edit.text() == "ALPHA_DD05",
           "«Сделать активной»: имя образца взято из папки")
-    check(s.cw.v1_spin.value() == -1.0,
-          "«Сделать активной»: local_config не загружается")
+    check(s.cw.v1_spin.value() == -0.55,
+          "«Сделать активной»: local_config загружен (partial -> global)")
+    check(s.cw.v1_spin.value() != -1.0,
+          "«Сделать активной»: значения из local_config применены")
     h._forget_block(alpha_block)
     check(h.tree.indexOfTopLevelItem(alpha_block) == -1,
           "«Удалить из Истории»: папка убрана из дерева")
@@ -651,7 +660,8 @@ def step_after_connection_error(s: Smoke) -> None:
     with open(os.path.join(s.workdir, "ERROR_DATA", files[0]), encoding="utf-8") as f:
         d = json.load(f)
     results = d["results"]
-    check(results["point_count"] == len(results["points"]) > 0,
+    check(results["point_count"] == len(results["voltage_V"])
+          == len(results["current_A"]) > 0,
           "потеря соединения: все накопленные точки записаны")
     check(d["timing"]["started_since_app_launch_s"]
           <= d["timing"]["saved_since_app_launch_s"],
@@ -669,7 +679,9 @@ def step_after_empty_error(s: Smoke) -> None:
     check(len(files) == 1, "ошибка до первой точки: файл всё равно создан")
     with open(os.path.join(s.workdir, "ERROR_EMPTY", files[0]), encoding="utf-8") as f:
         d = json.load(f)
-    check(d["results"]["points"] == [] and d["results"]["point_count"] == 0,
+    check(d["results"]["voltage_V"] == []
+          and d["results"]["current_A"] == []
+          and d["results"]["point_count"] == 0,
           "ошибка до первой точки: пустое измерение (0 точек)")
     check(d["sample"]["name"] == "ERROR_EMPTY",
           "ошибка до первой точки: параметры образца сохранены")

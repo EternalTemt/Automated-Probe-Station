@@ -388,9 +388,9 @@ class History(QWidget):
             action_open = menu.addAction("Открыть в проводнике")
             chosen = self._exec_menu(menu, pos)
             if chosen is action_primary and not self._locked:
-                self.activate_dir(dir_path)
+                # Session подтвердит конфиг; main затем вызовет activate_dir().
                 item.setExpanded(True)
-                self.sampleActivated.emit(os.path.basename(dir_path))
+                self.sampleActivated.emit(dir_path)
             elif chosen is action_forget:
                 self._forget_block(item)
             elif chosen is action_open:

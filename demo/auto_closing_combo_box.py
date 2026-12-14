@@ -9,12 +9,6 @@ class AutoClosingComboBox(QComboBox):
         super().__init__(parent)
         self.activated.connect(self._close_after_activation)
 
-    def _close_after_activation(self, index: int) -> None:
+    def _close_after_activation(self) -> None:
         """Закрыть список после завершения обработки выбора."""
-        print(f"# combo: activated, index={index}")
-        QTimer.singleShot(0, self._hide_and_report)
-
-    def _hide_and_report(self) -> None:
-        """Скрыть список и сообщить видимость его окна."""
-        self.hidePopup()
-        print(f"# combo: popup visible={self.view().window().isVisible()}")
+        QTimer.singleShot(0, self.hidePopup)

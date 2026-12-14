@@ -1,4 +1,6 @@
-from PySide6.QtCore import QRegularExpression, Qt, Signal
+import os
+
+from PySide6.QtCore import QRegularExpression, Qt, Signal, Slot
 from PySide6.QtGui import QFont, QFontMetrics, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -16,10 +18,12 @@ from PySide6.QtWidgets import (
 )
 
 from PS import MODE_SERIAL
+from series_dialog import SeriesDialog
+from session import I_MAX_FLOOR, default_config
 
-V1_MIN, V1_MAX = -1.000, -0.001
-V2_MIN, V2_MAX = 0.001, 1.000
-I_MAX_MIN, I_MAX_MAX = 1e-9, 0.1
+# Структурные границы полей: V1 строго отрицателен, V2 строго положителен.
+V1_UPPER = -0.001
+V2_LOWER = 0.001
 
 # Информационная проверка концевика в реальном режиме PS. Ни одно из
 # состояний не является разрешением/запретом измерения: это отдельная
@@ -90,6 +94,8 @@ class ControllerWidget(QWidget):
     """
 
     sig_start = Signal(dict)
+    sig_start_series = Signal(dict)
+    sig_series_pending = Signal(object)
     sampleStarted = Signal(str)
     sig_pause = Signal()
     sig_resume = Signal()
@@ -105,7 +111,11 @@ class ControllerWidget(QWidget):
         self._session = session
         self._state = "idle"
         self._manual_busy = False
+        self._launch_pending = False
+        self._series_snapshot: dict = {"active": False, "paused": False}
         self._pending_config: dict | None = None
+        self._config_valid = True
+        self._config_error = ""
         self._ps_mode: str | None = None
         self._lid_pending = False
         self._lid_generation = 0
@@ -113,6 +123,12 @@ class ControllerWidget(QWidget):
         self._shutdown = False
 
         layout = QVBoxLayout(self)
+
+        # До применения активного конфига поля показывают ровно те значения и
+        # границы, что заданы в Session.DEFAULT_CONFIG, без второй копии чисел.
+        default_cfg = default_config()
+        default_values = default_cfg["values"]
+        default_limits = default_cfg["limits"]
 
         form = QFormLayout()
 
@@ -127,47 +143,47 @@ class ControllerWidget(QWidget):
         form.addRow("Образец", self.sample_edit)
 
         self.v1_spin = QDoubleSpinBox()
-        self.v1_spin.setRange(V1_MIN, V1_MAX)
+        self.v1_spin.setRange(default_limits["V_min"], V1_UPPER)
         self.v1_spin.setDecimals(3)
         self.v1_spin.setSuffix(" В")
-        self.v1_spin.setValue(-1.000)
+        self.v1_spin.setValue(default_values["V1"])
         _fit_editor(self.v1_spin)
         form.addRow("V1 (начало)", self.v1_spin)
 
         self.v2_spin = QDoubleSpinBox()
-        self.v2_spin.setRange(V2_MIN, V2_MAX)
+        self.v2_spin.setRange(V2_LOWER, default_limits["V_max"])
         self.v2_spin.setDecimals(3)
         self.v2_spin.setSuffix(" В")
-        self.v2_spin.setValue(1.000)
+        self.v2_spin.setValue(default_values["V2"])
         _fit_editor(self.v2_spin)
         form.addRow("V2 (конец)", self.v2_spin)
 
         self.vs_spin = QDoubleSpinBox()
-        self.vs_spin.setRange(0.001, 2.0)
+        self.vs_spin.setRange(default_limits["Vs_min"], default_limits["Vs_max"])
         self.vs_spin.setDecimals(3)
         self.vs_spin.setSingleStep(0.05)
         self.vs_spin.setSuffix(" В")
-        self.vs_spin.setValue(0.1)
+        self.vs_spin.setValue(default_values["Vs"])
         self.vs_spin.valueChanged.connect(self._on_vs_changed)
         _fit_editor(self.vs_spin)
         form.addRow("Шаг Vs", self.vs_spin)
         self._on_vs_changed(self.vs_spin.value())
 
         self.dt_spin = QDoubleSpinBox()
-        self.dt_spin.setRange(0.0, 60.0)
+        self.dt_spin.setRange(default_limits["dt_min"], default_limits["dt_max"])
         self.dt_spin.setDecimals(3)
         self.dt_spin.setSingleStep(0.05)
         self.dt_spin.setSuffix(" с")
-        self.dt_spin.setValue(0.0)
+        self.dt_spin.setValue(default_values["dt"])
         _fit_editor(self.dt_spin)
         form.addRow("Δt", self.dt_spin)
 
         self.i_max_spin = QDoubleSpinBox()
-        self.i_max_spin.setRange(I_MAX_MIN, I_MAX_MAX)
+        self.i_max_spin.setRange(I_MAX_FLOOR, default_limits["i_max_limit"])
         self.i_max_spin.setDecimals(9)
         self.i_max_spin.setSingleStep(0.001)
         self.i_max_spin.setSuffix(" А")
-        self.i_max_spin.setValue(0.01)
+        self.i_max_spin.setValue(default_values["i_max"])
         _fit_editor(self.i_max_spin)
         form.addRow("I_max", self.i_max_spin)
 
@@ -270,7 +286,19 @@ class ControllerWidget(QWidget):
         buttons.setColumnStretch(0, 1)
         buttons.setColumnStretch(1, 1)
         layout.addLayout(buttons)
+
+        # Серия — отдельное немодальное окно; кнопка не блокируется на время
+        # измерения, чтобы окно можно было снова открыть и увидеть прогресс.
+        self.series_button = QPushButton("Серия пар…")
+        self.series_button.setToolTip("Очередь пар контактов и запуск серии")
+        self.series_button.setAccessibleName("Серия пар контактов")
+        self.series_button.clicked.connect(self.open_series_dialog)
+        layout.addWidget(self.series_button)
         layout.addStretch(1)
+
+        self.series_dialog = SeriesDialog(self, self)
+        self.series_dialog.set_chip_type(self.current_chip_type())
+        self.chipTypeChanged.connect(self.series_dialog.set_chip_type)
 
         self._update_buttons()
 
@@ -306,29 +334,165 @@ class ControllerWidget(QWidget):
         return values
 
     def _collect_params(self) -> dict | None:
-        """Собрать dict параметров для sig_start: values + папка образца и лимиты.
+        """Собрать параметры sig_start: values, активная папка и limits.
 
-        Папка образца (<workdir>/<sample>/) создаётся здесь — при нажатии start.
+        Путь сохранения берётся у Session: внешняя активная папка сохраняется
+        как есть, новый набранный образец получает <workdir>/<sample>.
         """
         params = self._collect_values()
         if params is None:
             return None
         if self._session is not None:
-            params["session_dir"] = self._session.sample_dir(params["sample"])
-            params["limits"] = self._session.read_config()["limits"]
+            directory = self._session.prepare_measurement(params["sample"])
+            if not directory:
+                self._show_error(
+                    self._session.last_error
+                    or "Не удалось подготовить папку образца.")
+                return None
+            cfg = self._session.config
+            if not cfg:
+                self._show_error(
+                    self._session.last_error or "Конфигурация не загружена.")
+                return None
+            params["session_dir"] = directory
+            params["limits"] = dict(cfg["limits"])
         return params
+
+    def on_directory_activated(self, directory: str) -> None:
+        """Session активировала папку: показать её имя в поле образца."""
+        if self._shutdown:
+            return
+        self.sample_edit.setText(os.path.basename(os.path.normpath(directory)))
+
+    # ---- серия пар -------------------------------------------------------------
+
+    def current_chip_type(self) -> str | None:
+        """Тип чипа, выбранный в основной панели (или None)."""
+        if self.radio_op2.isChecked():
+            return "OP2"
+        if self.radio_md2.isChecked():
+            return "MD2"
+        return None
+
+    def open_series_dialog(self) -> None:
+        """Показать немодальное окно серии (доступно и во время измерения)."""
+        if self._shutdown:
+            return
+        self.series_dialog.set_chip_type(self.current_chip_type())
+        self.series_dialog.show()
+        self.series_dialog.raise_()
+        self.series_dialog.activateWindow()
+
+    def series_edit_allowed(self) -> bool:
+        """Очередь редактируется только в idle (не во время измерения)."""
+        return (not self._shutdown and self._state == "idle"
+                and not self._launch_pending)
+
+    def series_can_launch(self) -> bool:
+        """Можно ли запускать серию: idle, не busy, есть образец."""
+        return (
+            not self._shutdown
+            and self._config_valid
+            and self._state == "idle"
+            and not self._launch_pending
+            and not self._manual_busy
+            and bool(self.sample_edit.text())
+            and self.current_chip_type() is not None
+        )
+
+    def launch_series(self, pairs) -> bool:
+        """Собрать params основной панели и запустить серию пар."""
+        if not self.series_can_launch():
+            self._show_error(
+                "Серия недоступна: дождитесь idle, задайте образец и тип чипа.")
+            return False
+        pairs = [tuple(pair) for pair in pairs]
+        if not pairs:
+            self._show_error("Очередь серии пуста.")
+            return False
+        params = self._collect_params()
+        if params is None:
+            return False
+        params["pairs"] = pairs
+        params["contactA"], params["contactB"] = pairs[0]
+        self._launch_pending = True
+        if self._ps_widget is not None:
+            self._ps_widget.set_enabled(False)
+        self.sampleStarted.emit(params["sample"])
+        self.sig_start_series.emit(params)
+        self._update_buttons()
+        return True
+
+    def apply_series_pending(self, pairs) -> None:
+        """Отправить изменённую pending-часть очереди (контроллер проверит)."""
+        if not self._series_snapshot.get("active"):
+            return
+        self.sig_series_pending.emit([tuple(pair) for pair in pairs])
+
+    @Slot(dict)
+    def on_series_updated(self, snapshot: dict) -> None:
+        """Снимок серии от контроллера: обновить окно и кнопки."""
+        if self._shutdown:
+            return
+        self._series_snapshot = dict(snapshot or {})
+        if self._series_snapshot.get("active"):
+            self._launch_pending = False
+        self.series_dialog.set_snapshot(self._series_snapshot)
+        self._update_buttons()
+
+    @Slot(str)
+    def on_series_error(self, message: str) -> None:
+        """Некорректная правка очереди: показать, не меняя состояние серии."""
+        if self._shutdown:
+            return
+        self._show_error(message)
+        self.series_dialog.show_message(message)
 
     def _init_from_config(self) -> None:
         """Применить активный конфиг при запуске приложения."""
-        if self._session is not None:
-            self.apply_config(self._session.read_config())
+        if self._session is None:
+            return
+        if self._session.reload():
+            cfg = self._session.config
+            if cfg:
+                self.apply_config_safe(cfg)
+        else:
+            self.on_config_error(
+                self._session.last_error or "Некорректная конфигурация.")
 
     def apply_config_safe(self, cfg: dict) -> None:
         """Слот для session.configChanged: применить в idle, иначе — после stop."""
+        if not cfg:
+            return
+        self._config_valid = True
+        self._clear_config_error()
         if self._state == "idle":
             self.apply_config(cfg)
         else:
             self._pending_config = cfg
+        self._update_buttons()
+
+    def on_config_error(self, message: str) -> None:
+        """Ошибка активного конфига: показать и запретить запуск."""
+        if self._shutdown:
+            return
+        self._config_valid = False
+        self._config_error = message or "Некорректная конфигурация."
+        # Ранее отложенная корректная правка больше не соответствует файлу.
+        self._pending_config = None
+        self._show_error(self._config_error)
+        if self.series_dialog.isVisible():
+            self.series_dialog.show_message(self._config_error)
+        self._update_buttons()
+
+    def _clear_config_error(self) -> None:
+        """Снять только ошибку конфига, не трогая прочие сообщения."""
+        if not self._config_error:
+            return
+        previous = self._config_error
+        self._config_error = ""
+        if self.status_label.text() == previous:
+            self._show_error("")
 
     def apply_config(self, cfg: dict) -> None:
         """Применить конфиг: limits — в диапазоны спинбоксов, values — в поля.
@@ -336,11 +500,11 @@ class ControllerWidget(QWidget):
         Поле «Образец» конфигом не управляется (sample в конфигах нет).
         """
         limits, values = cfg["limits"], cfg["values"]
-        self.v1_spin.setRange(limits["V_min"], -0.001)
-        self.v2_spin.setRange(0.001, limits["V_max"])
+        self.v1_spin.setRange(limits["V_min"], V1_UPPER)
+        self.v2_spin.setRange(V2_LOWER, limits["V_max"])
         self.vs_spin.setRange(limits["Vs_min"], limits["Vs_max"])
         self.dt_spin.setRange(limits["dt_min"], limits["dt_max"])
-        self.i_max_spin.setRange(1e-9, limits["i_max_limit"])
+        self.i_max_spin.setRange(I_MAX_FLOOR, limits["i_max_limit"])
 
         self.v1_spin.setValue(float(values["V1"]))
         self.v2_spin.setValue(float(values["V2"]))
@@ -366,6 +530,9 @@ class ControllerWidget(QWidget):
             return
         self._clear_error()
         if self._state == "idle":
+            if self._launch_pending:
+                self._show_error("Запуск уже отправлен, дождитесь ответа.")
+                return
             if self._manual_busy:
                 self._show_error(
                     "Дождитесь завершения операции с зондовой станцией."
@@ -377,11 +544,16 @@ class ControllerWidget(QWidget):
                 # иначе Apply мог бы встать в очередь перед/после старта.
                 if self._ps_widget is not None:
                     self._ps_widget.set_enabled(False)
+                self._launch_pending = True
                 self.sampleStarted.emit(params["sample"])
                 self.sig_start.emit(params)
+                self._update_buttons()
         elif self._state == "started":
             self.sig_pause.emit()
         elif self._state == "paused":
+            # Правки pending уходят в очередь раньше resume: контроллер
+            # применит их до продолжения текущей пары.
+            self.series_dialog.flush_pending()
             self.sig_resume.emit()
 
     # ---- информационная проверка концевика ------------------------------------
@@ -434,6 +606,8 @@ class ControllerWidget(QWidget):
             return
         self._shutdown = True
         self._invalidate_lid_check()
+        self.series_dialog.hide()
+        self.series_dialog.setEnabled(False)
         self.setEnabled(False)
 
     def _reset_lid_check(self) -> None:
@@ -545,6 +719,7 @@ class ControllerWidget(QWidget):
     def on_started(self) -> None:
         """Измерение запущено: заблокировать поля."""
         self._state = "started"
+        self._launch_pending = False
         self._set_inputs_enabled(False)
         self._update_buttons()
 
@@ -561,6 +736,7 @@ class ControllerWidget(QWidget):
         if self._shutdown:
             return
         self._state = "idle"
+        self._launch_pending = False
         self._set_inputs_enabled(True)
         self._reset_lid_check()
         self._update_buttons()
@@ -573,10 +749,13 @@ class ControllerWidget(QWidget):
         if self._shutdown:
             return
         self._state = "idle"
+        self._launch_pending = False
         self._set_inputs_enabled(True)
         self._reset_lid_check()
         self._update_buttons()
         self._show_error(reason)
+        if self.series_dialog.isVisible():
+            self.series_dialog.show_message(reason)
 
     def set_manual_busy(self, busy: bool) -> None:
         """Ручная операция PS выполняется: не пускать start в очередь к порту."""
@@ -593,11 +772,16 @@ class ControllerWidget(QWidget):
         if self._shutdown:
             self.start_button.setEnabled(False)
             self.stop_button.setEnabled(False)
+            if hasattr(self, "series_button"):
+                self.series_button.setEnabled(False)
             return
         self._set_caption(self.start_button, self._left_caption())
         self._set_caption(self.stop_button, self._right_caption())
         start_ready = self._state != "idle" or (
-            bool(self.sample_edit.text()) and not self._manual_busy
+            self._config_valid
+            and bool(self.sample_edit.text())
+            and not self._manual_busy
+            and not self._launch_pending
         )
         self.start_button.setEnabled(start_ready)
         if self._state != "idle":
@@ -607,6 +791,13 @@ class ControllerWidget(QWidget):
         else:
             stop_ready = False
         self.stop_button.setEnabled(stop_ready)
+        # Окно серии остаётся доступным во время измерения (только просмотр),
+        # чтобы его можно было снова открыть; в idle ручная работа PS закрывает.
+        if hasattr(self, "series_button"):
+            self.series_button.setEnabled(
+                not self._manual_busy or self._state != "idle")
+        if hasattr(self, "series_dialog"):
+            self.series_dialog.refresh_availability()
 
     def _set_inputs_enabled(self, enabled: bool) -> None:
         """Блокировка/разблокировка всех полей ввода."""
@@ -628,4 +819,5 @@ class ControllerWidget(QWidget):
         self.status_label.setText(text)
 
     def _clear_error(self) -> None:
-        self.status_label.setText("")
+        """Очистить обычное сообщение; ошибка конфига остаётся до исправления."""
+        self.status_label.setText(self._config_error)

@@ -1,9 +1,10 @@
 """Focused tests for the unified measurement file format.
 
-Covers canonical schema v1 serialization/roundtrip, precision, empty results,
-validation failures (count mismatch, non-finite, bool-as-int, unknown version),
-legacy .vac compatibility, atomic no-overwrite writes, and history discovery of
-new JSON + old VAC while excluding configs/arbitrary JSON.
+Covers canonical schema v2 serialization/roundtrip (parallel voltage_V/current_A
+arrays), precision, empty results, validation failures (count/length mismatch,
+non-finite, bool-as-number, unknown version), historical schema v1 points
+compatibility, legacy .vac compatibility, atomic no-overwrite writes, and
+history discovery of new JSON + old VAC while excluding configs/arbitrary JSON.
 
 No hardware and no real sample data: only temp dirs under /tmp/opencode.
 """
@@ -97,7 +98,7 @@ class CanonicalFormatTests(TmpDirMixin):
         write_measurement(path, document)
 
         loaded = read_measurement(path)
-        self.assertEqual(loaded.format, "schema1")
+        self.assertEqual(loaded.format, "schema2")
         self.assertEqual(list(loaded.voltages), voltages)
         self.assertEqual(list(loaded.currents), currents)
         self.assertEqual(loaded.sample_name, "SAMPLE")
@@ -109,10 +110,14 @@ class CanonicalFormatTests(TmpDirMixin):
             text = f.read()
         self.assertTrue(text.endswith("\n"), "файл оканчивается переводом строки")
         raw = json.loads(text)
-        self.assertTrue(all(isinstance(p["voltage_V"], (int, float))
-                            and not isinstance(p["voltage_V"], bool)
-                            for p in raw["results"]["points"]),
-                        "точки записаны JSON-числами, не строками")
+        self.assertEqual(raw["schema_version"], 2)
+        self.assertEqual(set(raw["results"]),
+                         {"point_count", "voltage_V", "current_A"})
+        for key in ("voltage_V", "current_A"):
+            self.assertTrue(all(isinstance(value, (int, float))
+                                and not isinstance(value, bool)
+                                for value in raw["results"][key]),
+                            f"results.{key}: JSON-числа, не строки")
         self.assertIn(repr(voltages[0]), text, "float не урезан до 6e")
 
     def test_cyrillic_is_utf8_not_ascii_escaped(self):
@@ -127,7 +132,8 @@ class CanonicalFormatTests(TmpDirMixin):
     def test_empty_measurement_is_valid(self):
         document = make_document(voltages=(), currents=())
         self.assertEqual(document["results"]["point_count"], 0)
-        self.assertEqual(document["results"]["points"], [])
+        self.assertEqual(document["results"]["voltage_V"], [])
+        self.assertEqual(document["results"]["current_A"], [])
         path = self.path("empty.json")
         write_measurement(path, document)
         loaded = read_measurement(path)
@@ -150,7 +156,7 @@ class CanonicalFormatTests(TmpDirMixin):
 
         document = make_document()
         document = json.loads(json.dumps(document))
-        document["results"]["points"][0]["voltage_V"] = 10 ** 400
+        document["results"]["voltage_V"][0] = 10 ** 400
         path = self.path("huge.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(document, f)
@@ -202,8 +208,24 @@ class CanonicalFormatTests(TmpDirMixin):
         cases.append(bool_contact)
 
         string_point = json.loads(json.dumps(base))
-        string_point["results"]["points"][0]["voltage_V"] = "0.0"
+        string_point["results"]["voltage_V"][0] = "0.0"
         cases.append(string_point)
+
+        bool_value = json.loads(json.dumps(base))
+        bool_value["results"]["current_A"][0] = True
+        cases.append(bool_value)
+
+        short_array = json.loads(json.dumps(base))
+        short_array["results"]["current_A"] = short_array["results"]["current_A"][:-1]
+        cases.append(short_array)
+
+        missing_array = json.loads(json.dumps(base))
+        missing_array["results"].pop("current_A")
+        cases.append(missing_array)
+
+        missing_count = json.loads(json.dumps(base))
+        missing_count["results"].pop("point_count")
+        cases.append(missing_count)
 
         bad_channel = json.loads(json.dumps(base))
         bad_channel["settings"]["channel"] = "C"
@@ -221,6 +243,64 @@ class CanonicalFormatTests(TmpDirMixin):
             with self.subTest(case=index):
                 with self.assertRaises(MeasurementError):
                     validate_document(document)
+
+
+class SchemaVersionTests(TmpDirMixin):
+    def test_new_document_is_v2_arrays(self):
+        document = make_document(voltages=(-1.5, 0.0, 0.25),
+                                 currents=(-1e-12, 0.0, 2.5e-9))
+        self.assertEqual(document["schema_version"], 2)
+        self.assertEqual(set(document["results"]),
+                         {"point_count", "voltage_V", "current_A"})
+        self.assertEqual(document["results"]["voltage_V"],
+                         [-1.5, 0.0, 0.25])
+        self.assertEqual(document["results"]["current_A"],
+                         [-1e-12, 0.0, 2.5e-9])
+        self.assertEqual(document["results"]["point_count"], 3)
+
+    def test_negative_and_tiny_float_precision_roundtrip(self):
+        voltages = [-1.2345678901234567e-12, -1e-300, 0.0]
+        currents = [-3.141592653589793e-09, -2.5e-320, 1e-300]
+        path = self.path("precise.json")
+        write_measurement(path, make_document(voltages=voltages, currents=currents))
+        loaded = read_measurement(path)
+        self.assertEqual(list(loaded.voltages), voltages)
+        self.assertEqual(list(loaded.currents), currents)
+
+    def test_writer_rejects_historical_v1(self):
+        document = make_document()
+        document["schema_version"] = 1
+        document["results"] = {
+            "point_count": 1,
+            "points": [{"voltage_V": 0.0, "current_A": 0.0}],
+        }
+        path = self.path("v1_write.json")
+        with self.assertRaises(MeasurementError):
+            write_measurement(path, document)
+        self.assertFalse(os.path.exists(path))
+
+    def test_historical_v1_points_still_read(self):
+        path = self.path("v1.json")
+        base = make_document()
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({
+                "schema_version": 1,
+                "sample": base["sample"],
+                "settings": base["settings"],
+                "timing": base["timing"],
+                "results": {
+                    "point_count": 2,
+                    "points": [
+                        {"voltage_V": -1.0, "current_A": -1.2e-9},
+                        {"voltage_V": 0.0, "current_A": 2.4e-9},
+                    ],
+                },
+            }, f)
+        loaded = read_measurement(path)
+        self.assertEqual(loaded.format, "schema1")
+        self.assertEqual(list(loaded.voltages), [-1.0, 0.0])
+        self.assertEqual(list(loaded.currents), [-1.2e-9, 2.4e-9])
+        self.assertEqual(loaded.document["schema_version"], 1)
 
 
 class LegacyCompatibilityTests(TmpDirMixin):
@@ -341,7 +421,7 @@ class AtomicWriteTests(TmpDirMixin):
         self.assertTrue(os.path.exists(path), "опубликованный файл сохранён")
         with open(path, encoding="utf-8") as f:
             loaded = json.load(f)
-        self.assertEqual(loaded["schema_version"], 1)
+        self.assertEqual(loaded["schema_version"], 2)
         self.assertEqual(loaded["results"]["point_count"],
                          document["results"]["point_count"])
 
@@ -366,6 +446,19 @@ class HistoryDiscoveryTests(TmpDirMixin):
         super().setUp()
         self.valid = self.path("2026-01-01_10-00-00_S_A01_B02.json")
         write_measurement(self.valid, make_document())
+        self.schema1 = self.path("2026-01-01_10-00-08_S1_A01_B02.json")
+        base = make_document()
+        with open(self.schema1, "w", encoding="utf-8") as f:
+            json.dump({
+                "schema_version": 1,
+                "sample": base["sample"],
+                "settings": base["settings"],
+                "timing": base["timing"],
+                "results": {
+                    "point_count": 1,
+                    "points": [{"voltage_V": 0.0, "current_A": 0.0}],
+                },
+            }, f)
         self.legacy_data = self.path("2026-01-01_10-00-01_L_A01_B02.vac")
         with open(self.legacy_data, "w", encoding="utf-8") as f:
             json.dump({"params": {"sample": "L"}, "columns": ["V", "I"],
@@ -436,7 +529,7 @@ class HistoryDiscoveryTests(TmpDirMixin):
     def test_new_and_old_coexist_configs_excluded(self):
         history = History(workdir=self.tmp)
         items = set(history._items)
-        for path in (self.valid, self.legacy_data, self.legacy_ui,
+        for path in (self.valid, self.schema1, self.legacy_data, self.legacy_ui,
                      self.broken_vac, self.broken_json, self.malformed,
                      self.shaped_no_version, self.known_name_bad,
                      self.invalid_utf8, self.legacy_json_ok):
@@ -448,9 +541,11 @@ class HistoryDiscoveryTests(TmpDirMixin):
                      self.upper_local):
             self.assertNotIn(path, items)
         self.assertNotIn(self.config, history._blocks)
+        self.assertEqual(read_curves(self.schema1), ([0.0], [0.0]))
 
     def test_candidate_helper_discriminates(self):
         self.assertTrue(is_measurement_candidate(self.valid))
+        self.assertTrue(is_measurement_candidate(self.schema1))
         self.assertTrue(is_measurement_candidate(self.legacy_data))
         self.assertFalse(is_measurement_candidate(self.config))
         self.assertFalse(is_measurement_candidate(self.local_config))

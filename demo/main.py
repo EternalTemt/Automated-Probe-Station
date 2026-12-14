@@ -85,10 +85,19 @@ def wire(app, controller, k2636b, ps, window, graph, history,
          controller_widget, actual_iv, ps_widget, session, deviceThread) -> None:
     """Все connect() приложения — в одном месте."""
     controller_widget.sig_start.connect(controller.start, QC)
+    controller_widget.sig_start_series.connect(controller.start_series, QC)
+    controller_widget.sig_series_pending.connect(controller.set_series_pending, QC)
     controller_widget.sampleStarted.connect(
-        lambda sample: history.activate_dir(session.sample_dir(sample)))
+        lambda sample: history.activate_dir(session.active_directory)
+        if session.active_directory else None)
     controller_widget.sampleStarted.connect(lambda: history.set_locked(True))
-    history.sampleActivated.connect(controller_widget.sample_edit.setText)
+    def activate_sample_directory(directory: str) -> None:
+        # Подсвечивать папку только после успешной загрузки её конфигурации.
+        if session.activate_directory(directory):
+            history.activate_dir(directory)
+
+    history.sampleActivated.connect(activate_sample_directory)
+    session.directoryActivated.connect(controller_widget.on_directory_activated)
     controller.startDone.connect(lambda: history.set_locked(True), QC)
     controller.stopDone.connect(lambda: history.set_locked(False), QC)
     controller.startFailed.connect(lambda: history.set_locked(False), QC)
@@ -114,6 +123,13 @@ def wire(app, controller, k2636b, ps, window, graph, history,
     controller.stopDone.connect(history.on_measurement_saved, QC)
     controller.stopDone.connect(graph.clear, QC)
 
+    # Серия: каждая сохранённая пара сразу попадает в историю; живая кривая
+    # очищается, но GUI между парами НЕ разблокируется (нет stopDone).
+    controller.pairSaved.connect(history.on_measurement_saved, QC)
+    controller.pairSaved.connect(graph.clear, QC)
+    controller.seriesUpdated.connect(controller_widget.on_series_updated, QC)
+    controller.seriesError.connect(controller_widget.on_series_error, QC)
+
     def on_curve_toggled(path: str, on: bool, color) -> None:
         """Галочка истории: построить кривую из .json/.vac или снять её."""
         if not on:
@@ -129,6 +145,7 @@ def wire(app, controller, k2636b, ps, window, graph, history,
     history.curveToggled.connect(on_curve_toggled)
 
     session.configChanged.connect(controller_widget.apply_config_safe)
+    session.configError.connect(controller_widget.on_config_error)
 
     k2636b.newIV_A.connect(actual_iv.on_iv_A, QC)
     k2636b.newIV_B.connect(actual_iv.on_iv_B, QC)

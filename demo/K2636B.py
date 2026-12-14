@@ -166,36 +166,41 @@ class K2636B(QObject):
             self.connectionLost.emit()
             raise
 
-    def set_output_A(self, output: bool) -> None:
-        self._set_output("A", output)
+    def set_output_A(self, output: bool) -> bool:
+        return self._set_output("A", output)
 
-    def set_output_B(self, output: bool) -> None:
-        self._set_output("B", output)
+    def set_output_B(self, output: bool) -> bool:
+        return self._set_output("B", output)
 
-    def _set_output(self, ch: str, output: bool) -> None:
-        """Установить output и ПЕРЕПРОВЕРИТЬ фактический статус с прибора."""
+    def _set_output(self, ch: str, output: bool) -> bool:
+        """Установить output и ПЕРЕПРОВЕРИТЬ фактический статус с прибора.
+
+        Возвращает True только при подтверждённом совпадении состояния.
+        """
         if self.debug:
             print(f"# K2636B: set_output_{ch}({output})")
         if not self.opened:
             print("# K2636B err: not opened")
-            return
+            return False
 
         if not self.simulated:
             try:
                 self._write_real(f"smu{ch.lower()}.source.output = {'1' if output else '0'}\n")
             except Exception:
-                return
+                return False
 
         if ch == "A":
             self.outputA = output
         else:
             self.outputB = output
 
-        actual = self.get_output_A() if ch == "A" else self.get_output_B()
+        actual = self.output_state(ch)
         if actual != output:
             self.error.emit(
                 f"K2636B: канал {ch}: запрошен output={output}, прибор вернул {actual}"
             )
+            return False
+        return True
 
     def get_output_A(self) -> bool:
         return self._get_output("A")
@@ -203,21 +208,29 @@ class K2636B(QObject):
     def get_output_B(self) -> bool:
         return self._get_output("B")
 
-    def _get_output(self, ch: str) -> bool:
+    def output_state(self, ch: str) -> bool | None:
+        """Фактическое состояние output: True/False, либо None если неизвестно.
+
+        В отличие от ``get_output_*`` не маскирует сбой связи/чтения значением
+        False: вызывающий может отличить подтверждённое выключение от отказа.
+        """
         if self.debug:
-            print(f"# K2636B: get_output_{ch}")
+            print(f"# K2636B: output_state_{ch}")
         if not self.opened:
             print("# K2636B err: not opened")
-            return False
+            return None
 
         if self.simulated:
             actual = self.outputA if ch == "A" else self.outputB
         else:
             try:
                 self._write_real(f"print(smu{ch.lower()}.source.output)\n")
-                actual = bool(float(self._read_real()))
+                value = float(self._read_real())
+                if value not in (0, 1):
+                    return None
+                actual = bool(value)
             except Exception:
-                return False
+                return None
             if ch == "A":
                 self.outputA = actual
             else:
@@ -229,30 +242,35 @@ class K2636B(QObject):
             self.newOut_B.emit(actual)
         return actual
 
-    def set_voltage_A(self, voltage: float) -> None:
-        self._set_voltage("A", voltage)
+    def _get_output(self, ch: str) -> bool:
+        actual = self.output_state(ch)
+        return bool(actual)
 
-    def set_voltage_B(self, voltage: float) -> None:
-        self._set_voltage("B", voltage)
+    def set_voltage_A(self, voltage: float) -> bool:
+        return self._set_voltage("A", voltage)
 
-    def _set_voltage(self, ch: str, voltage: float) -> None:
-        """Задать уровень напряжения на канале (источник DCV)."""
+    def set_voltage_B(self, voltage: float) -> bool:
+        return self._set_voltage("B", voltage)
+
+    def _set_voltage(self, ch: str, voltage: float) -> bool:
+        """Задать уровень напряжения на канале (источник DCV); True при записи."""
         if self.debug:
             print(f"# K2636B: set_voltage_{ch}({voltage})")
         if not self.opened:
             print("# K2636B err: not opened")
-            return
+            return False
 
         if not self.simulated:
             try:
                 self._write_real(f"smu{ch.lower()}.source.levelv = {voltage:.4f}\n")
             except Exception:
-                return
+                return False
 
         if ch == "A":
             self.voltageA = voltage
         else:
             self.voltageB = voltage
+        return True
 
     def get_iv_A(self) -> tuple[float, float]:
         return self._get_iv("A")
@@ -260,13 +278,25 @@ class K2636B(QObject):
     def get_iv_B(self) -> tuple[float, float]:
         return self._get_iv("B")
 
+    def get_iv_A_checked(self) -> tuple[float, float] | None:
+        """Пара (i, v) канала A или None, если ответа/валидных данных нет."""
+        return self._get_iv_checked("A")
+
+    def get_iv_B_checked(self) -> tuple[float, float] | None:
+        """Пара (i, v) канала B или None, если ответа/валидных данных нет."""
+        return self._get_iv_checked("B")
+
     def _get_iv(self, ch: str) -> tuple[float, float]:
-        """Снять пару (i, v) с канала и разослать её подписчикам (newIV_*)."""
+        iv = self._get_iv_checked(ch)
+        return (0.0, 0.0) if iv is None else iv
+
+    def _get_iv_checked(self, ch: str) -> tuple[float, float] | None:
+        """Снять пару (i, v) и разослать подписчикам; None при сбое/мусоре."""
         if self.debug:
             print(f"# K2636B: get_iv_{ch}")
         if not self.opened:
             print("# K2636B err: not opened")
-            return (0.0, 0.0)
+            return None
 
         if self.simulated:
             u = self.voltageA if ch == "A" else self.voltageB
@@ -274,10 +304,15 @@ class K2636B(QObject):
         else:
             try:
                 self._write_real(f"print(smu{ch.lower()}.measure.iv())\n")
-                iv = tuple(map(float, self._read_real().split()))
+                parts = self._read_real().split()
+                if len(parts) != 2:
+                    return None
+                iv = (float(parts[0]), float(parts[1]))
             except Exception:
-                return (0.0, 0.0)
+                return None
 
+        if not all(math.isfinite(value) for value in iv):
+            return None
         if ch == "A":
             self.currentA, self.voltageA = iv[0], iv[1]
             self.newIV_A.emit(iv)
@@ -286,30 +321,31 @@ class K2636B(QObject):
             self.newIV_B.emit(iv)
         return iv
 
-    def set_i_max_A(self, limit: float) -> None:
-        self._set_i_max("A", limit)
+    def set_i_max_A(self, limit: float) -> bool:
+        return self._set_i_max("A", limit)
 
-    def set_i_max_B(self, limit: float) -> None:
-        self._set_i_max("B", limit)
+    def set_i_max_B(self, limit: float) -> bool:
+        return self._set_i_max("B", limit)
 
-    def _set_i_max(self, ch: str, limit: float) -> None:
-        """Установить ограничение тока канала (команда smuX.source.limiti)."""
+    def _set_i_max(self, ch: str, limit: float) -> bool:
+        """Установить ограничение тока (smuX.source.limiti); True при записи."""
         if self.debug:
             print(f"# K2636B: set_i_max_{ch}({limit})")
         if not self.opened:
             print("# K2636B err: not opened")
-            return
+            return False
 
         if not self.simulated:
             try:
                 self._write_real(f"smu{ch.lower()}.source.limiti = {limit:.6e}\n")
             except Exception:
-                return
+                return False
 
         if ch == "A":
             self._i_maxA = limit
         else:
             self._i_maxB = limit
+        return True
 
     def _sim_iv(self, ch: str, u: float) -> tuple[float, float]:
         """Правдоподобная модель ВАХ для работы без прибора."""

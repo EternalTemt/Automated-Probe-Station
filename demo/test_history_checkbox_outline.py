@@ -159,6 +159,28 @@ class HistoryCheckboxOutlineTests(unittest.TestCase):
         self.assertEqual(self.checked_item.checkState(0).value, 2)
         self.assertEqual(self.unchecked_item.checkState(0).value, 0)
 
+    def test_context_menu_activation_emits_full_path_only_when_unlocked(self):
+        sample_dir = os.path.join(self.tmp, "SAMPLE")
+        emitted = []
+        self.history.sampleActivated.connect(emitted.append)
+        original = History._exec_menu
+        History._exec_menu = lambda self, menu, pos: menu.actions()[0]
+        try:
+            self.history._on_context_menu(
+                self.history.tree.visualItemRect(self.block).center())
+            self.assertEqual(emitted, [sample_dir],
+                             "активация передаёт полный путь, не basename")
+
+            self.history.set_locked(True)
+            emitted.clear()
+            self.history._on_context_menu(
+                self.history.tree.visualItemRect(self.block).center())
+            self.assertEqual(emitted, [],
+                             "во время измерения/паузы смена папки запрещена")
+        finally:
+            History._exec_menu = original
+            self.history.set_locked(False)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
